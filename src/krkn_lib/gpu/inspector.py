@@ -11,6 +11,7 @@ from dataclasses import replace
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from ._snapshot import device_scopes, query_result_to_snapshot_parts
 from .models import (
     Availability,
     Conflict,
@@ -20,7 +21,6 @@ from .models import (
     GpuSnapshot,
     Measurement,
     WorkloadMapping,
-    _select_snapshot_measurements,
     utc_now,
 )
 from .inventory import (
@@ -33,7 +33,6 @@ from .metadata import _node_ready_status
 from .nvml import LocalNvmlSource
 from .parsers import (
     NvidiaQuery,
-    field_definition,
     parse_device_list,
     parse_gpu_xml,
     parse_topology,
@@ -44,22 +43,6 @@ from .reader import AccessPod, GpuQueryReader, KubernetesPodReader, QueryResult
 _GPU_QUERY = ("nvidia-smi", "-q", "-x")
 _GPU_LIST = ("nvidia-smi", "-L")
 _GPU_TOPOLOGY = ("nvidia-smi", "topo", "-m")
-
-
-def _device_scopes(node: GpuNode) -> dict[str, str]:
-    scopes = {
-        device.uuid: "physical_gpu"
-        for device in node.physical_gpus
-        if device.uuid
-    }
-    scopes.update(
-        {
-            device.uuid: "mig_partition"
-            for device in node.mig_partitions
-            if device.uuid
-        }
-    )
-    return scopes
 
 
 def _snapshot_targets(
@@ -522,60 +505,36 @@ class NvidiaGpuInspector:
         if not uuids:
             return [], [f"node {name} has no known GPU device UUIDs"]
 
-        scopes = _device_scopes(node)
+        local = name == self.local_node_name and self.nvml_source is not None
+        source = "nvml" if local else "pod-exec"
+        queried = None
+        error = None
         try:
-            if name == self.local_node_name and self.nvml_source is not None:
+            if local:
                 queried = self._collect_nvml(fields, deadline)
-                source = "nvml"
             else:
                 response = self._query(name, _GPU_QUERY, deadline)
+                source = response.source
                 if not response.succeeded:
                     raise RuntimeError(
                         response.stderr
                         or f"nvidia-smi exited {response.exit_code}"
                     )
                 queried = parse_gpu_xml(response.stdout, fields)
-                source = response.source
-
-            fresh_uuids = {
-                item.uuid
-                for item in [*queried.gpus, *queried.mig_partitions]
-                if item.uuid
-            }
-            measurements, missing_devices = _select_snapshot_measurements(
-                queried.measurements,
-                sorted(uuids),
-                fresh_uuids,
-                fields,
-                {
-                    field_name: field_definition(field_name)
-                    for field_name in fields
-                },
-                scopes,
-                source,
-            )
-            errors = [
-                f"{name}: device {uuid} absent from fresh NVIDIA query"
-                for uuid in missing_devices
-            ]
-            return measurements, errors
         except Exception as exc:
-            reason = _error(exc)
-            source = "nvml" if name == self.local_node_name else "pod-exec"
-            measurements, _ = _select_snapshot_measurements(
-                [],
-                sorted(uuids),
-                set(),
-                fields,
-                {
-                    field_name: field_definition(field_name)
-                    for field_name in fields
-                },
-                scopes,
-                source,
-                unavailable_reason=reason,
-            )
-            return measurements, [f"{name}: {reason}"]
+            error = _error(exc)
+
+        measurements, errors = query_result_to_snapshot_parts(
+            queried,
+            source=source,
+            fields=fields,
+            device_uuids=uuids,
+            known_device_scopes=device_scopes(
+                node.physical_gpus, node.mig_partitions
+            ),
+            query_error=error,
+        )
+        return measurements, [f"{name}: {error}" for error in errors]
 
     def snapshot(
         self,

@@ -1,8 +1,7 @@
 """Read-only NVIDIA GPU discovery and on-demand measurements."""
 
-from .inspector import NvidiaGpuInspector
-from .local import MEMORY_FIELDS, snapshot_local_gpus
-from .metadata import GpuPodCandidate, list_gpu_nodes, list_gpu_pod_candidates
+from importlib import import_module as _import_module
+
 from .models import (
     Availability,
     GpuInventory,
@@ -11,8 +10,7 @@ from .models import (
     Measurement,
     WorkloadMapping,
 )
-from .nvml import LocalNvmlSource
-from .reader import AccessPod
+from .resources import is_gpu_resource
 from .telemetry import (
     GpuObservation,
     GpuRestoration,
@@ -36,7 +34,33 @@ __all__ = [
     "NvidiaGpuInspector",
     "WorkloadMapping",
     "MEMORY_FIELDS",
+    "is_gpu_resource",
     "list_gpu_nodes",
     "list_gpu_pod_candidates",
     "snapshot_local_gpus",
 ]
+
+# Keep model imports independent of the GPU collection backends.
+_ACCESS_EXPORTS = {
+    "AccessPod": ".reader",
+    "GpuPodCandidate": ".metadata",
+    "LocalNvmlSource": ".nvml",
+    "MEMORY_FIELDS": ".local",
+    "NvidiaGpuInspector": ".inspector",
+    "list_gpu_nodes": ".metadata",
+    "list_gpu_pod_candidates": ".metadata",
+    "snapshot_local_gpus": ".local",
+}
+
+
+def __getattr__(name: str):
+    module = _ACCESS_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module(module, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _ACCESS_EXPORTS.keys())

@@ -234,6 +234,11 @@ class ElasticChaosRunTelemetry(Document):
     class Index:
         name = "chaos_run_telemetry"
 
+    @classmethod
+    def index_mapping(cls) -> dict:
+        """Return the mapping for provisioning a telemetry index."""
+        return cls._index.to_dict()["mappings"]
+
     def __init__(
         self, chaos_run_telemetry: ChaosRunTelemetry = None, **kwargs
     ):

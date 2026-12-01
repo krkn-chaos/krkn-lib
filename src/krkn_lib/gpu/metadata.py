@@ -11,8 +11,9 @@ from typing import Any
 
 from kubernetes.utils.quantity import parse_quantity
 
+from .resources import is_gpu_resource
 
-_DEFAULT_RESOURCE_NAME = "nvidia.com/gpu"
+
 _PAGE_SIZE = 500
 
 
@@ -28,17 +29,7 @@ class GpuPodCandidate:
     requests_gpu: bool
 
 
-def is_gpu_resource(name: str, resource_name: str | None = None) -> bool:
-    """Match advertised GPU resources, or the standard and configured names."""
-    return name != "nvidia.com/hostdev" and (
-        name in ("nvidia.com/gpu", "nvidia.com/gpu.shared")
-        or name.startswith("nvidia.com/mig-")
-        or name == resource_name
-        or (resource_name is None and name.startswith("nvidia.com/gpu."))
-    )
-
-
-def _candidate_resource_names(names, resource_name: str):
+def _candidate_resource_names(names, resource_name: str | None):
     return (name for name in names if is_gpu_resource(name, resource_name))
 
 
@@ -98,13 +89,14 @@ def list_gpu_nodes(
     core_api: Any,
     label_selector: str,
     *,
-    resource_name: str = _DEFAULT_RESOURCE_NAME,
+    resource_name: str | None = None,
     ready_only: bool = False,
     timeout_seconds: float = 10,
 ) -> list[str]:
     """List nodes advertising a positive allocatable GPU resource.
 
     Set ``ready_only`` to require the Kubernetes ``Ready=True`` condition.
+    ``resource_name`` adds an exact match to the built-in NVIDIA GPU names.
     Capacity is used only when the allocatable map does not contain that
     resource key. Kubernetes API failures are propagated without returning a
     partial list.
@@ -136,7 +128,7 @@ def list_gpu_nodes(
     return result
 
 
-def _pod_requests_gpu(pod: Any, resource_name: str) -> bool:
+def _pod_requests_gpu(pod: Any, resource_name: str | None) -> bool:
     spec = getattr(pod, "spec", None)
     containers = chain(
         getattr(spec, "containers", None) or (),
@@ -159,13 +151,14 @@ def list_gpu_pod_candidates(
     namespace: str,
     label_selector: str,
     *,
-    resource_name: str = _DEFAULT_RESOURCE_NAME,
+    resource_name: str | None = None,
     timeout_seconds: float = 10,
 ) -> list[GpuPodCandidate]:
     """List matching pods and flag GPU requests in regular and init containers.
 
     This describes resource declarations, not current GPU assignments.
     No pods are filtered out by phase or GPU request.
+    ``resource_name`` adds an exact match to the built-in NVIDIA GPU names.
     """
     pods = _list_pages(
         lambda **kwargs: core_api.list_namespaced_pod(

@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import unittest
 
 from krkn_lib.gpu.models import Availability, Evidence, GpuSnapshot, Measurement
@@ -13,6 +15,23 @@ from krkn_lib.models.telemetry import ChaosRunTelemetry, ScenarioTelemetry
 
 
 class GpuTelemetryTests(unittest.TestCase):
+    def test_core_telemetry_does_not_load_gpu_backends(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "from krkn_lib.models.telemetry import ScenarioTelemetry\n"
+                "scenario = ScenarioTelemetry({'start_timestamp': 0, "
+                "'end_timestamp': 0, 'gpu': {'fault_type': 'vram-pressure'}})\n"
+                "assert scenario.gpu.fault_type == 'vram-pressure'\n"
+                "backends = {'krkn_lib.gpu.' + name for name in "
+                "('inspector', 'reader', 'local', 'metadata', 'nvml')}\n"
+                "assert not (backends & sys.modules.keys()), backends & sys.modules.keys()\n",
+            ],
+            check=True,
+        )
+
     def _gpu_payload(self):
         snapshot = GpuSnapshot(
             context="test-context",

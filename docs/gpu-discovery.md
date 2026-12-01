@@ -147,3 +147,29 @@ the selected devices, so the controller does not need local GPU access.
 
 Only run workload mapping in an approved test namespace. Discovery and
 snapshots leave cluster resources unchanged.
+
+## GPU telemetry index setup
+
+When Elasticsearch or OpenSearch telemetry is enabled, Krkn creates a
+missing `elastic.telemetry_index` (default `krkn-telemetry`) before scenarios
+run. On GPU runs it also adds missing GPU mappings to compatible existing
+write indexes. Document uploads do not perform mapping checks. Metrics and
+alert indexes still use the backend's normal auto-create behavior.
+
+Manual setup is only needed if the Krkn account cannot prepare the index or
+an existing write index has an incompatible mapping. For a restricted
+account, an administrator can create the index or install a matching index
+template if automatic creation is enabled. Generate the body for
+`PUT /<index-name>` with:
+
+```bash
+python -c 'import json; from krkn_lib.models.elastic.models import ElasticChaosRunTelemetry as T; print(json.dumps({"mappings": T.index_mapping()}))'
+```
+
+The mapping keeps `scenarios` nested and stores `scenarios.gpu` in `_source`
+without indexing its contents. If a nested `scenarios` field already exists
+without `gpu`, an administrator can add the `gpu` field from the generated
+mapping with `PUT /<index-name>/_mapping`. An existing `object` mapping for
+`scenarios` or an incompatible `scenarios.gpu` must be replaced: set
+`elastic.telemetry_index` to a fresh name or create a new index, reindex any
+history you need, and switch the write alias.

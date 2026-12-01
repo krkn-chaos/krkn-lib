@@ -130,6 +130,10 @@ class FakeApi:
 
 
 class FakeReader:
+    node_source = (
+        "pod-exec:gpu-operator/nvidia-driver-daemonset-abc/nvidia-driver-ctr"
+    )
+
     def __init__(self):
         self.responses = {
             ("gpu-node", ("nvidia-smi", "-q", "-x")): GPU_XML,
@@ -143,8 +147,8 @@ class FakeReader:
         if isinstance(value, Exception):
             raise value
         if value is None:
-            return QueryResult("", "driver inaccessible", 1, "fake")
-        return QueryResult(value, "", 0, "fake")
+            return QueryResult("", "driver inaccessible", 1, self.node_source)
+        return QueryResult(value, "", 0, self.node_source)
 
     def query_container(
         self, namespace, pod_name, container_name, command, timeout_seconds
@@ -309,6 +313,9 @@ class GpuDiscoveryTests(unittest.TestCase):
         decoded = json.loads(json.dumps(snapshot.to_dict()))
         self.assertEqual(decoded["context"], "ibm-test")
         self.assertEqual(decoded["measurements"][0]["status"], "available")
+        self.assertEqual(
+            decoded["measurements"][0]["source"], self.reader.node_source
+        )
         xid = next(
             item
             for item in snapshot.measurements
@@ -344,6 +351,7 @@ class GpuDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             snapshot.measurements[0].status, Availability.UNAVAILABLE
         )
+        self.assertEqual(snapshot.measurements[0].source, self.reader.node_source)
         self.assertIn("absent from fresh", snapshot.errors[0])
 
     def test_missing_snapshot_measurements_have_stable_order(self):

@@ -6,12 +6,9 @@ import subprocess
 from collections.abc import Callable, Sequence
 from xml.etree.ElementTree import ParseError
 
-from .models import (
-    GpuSnapshot,
-    _select_snapshot_measurements,
-    utc_now,
-)
-from .parsers import field_definition, parse_gpu_xml, supported_fields
+from ._snapshot import query_result_to_snapshot_parts
+from .models import GpuSnapshot, utc_now
+from .parsers import parse_gpu_xml, supported_fields
 
 MEMORY_FIELDS = (
     "memory_total_bytes",
@@ -42,6 +39,8 @@ def snapshot_local_gpus(
         raise ValueError(f"unknown GPU fields: {', '.join(sorted(invalid))}")
 
     source = "local:nvidia-smi -q -x"
+    queried = None
+    error = None
     try:
         result = (run or subprocess.run)(
             (executable, "-q", "-x"),
@@ -68,56 +67,13 @@ def snapshot_local_gpus(
                     device.uuid for device in queried.gpus
                 ):
                     error = "local nvidia-smi reported no identifiable GPUs"
-                else:
-                    for measurement in queried.measurements:
-                        measurement.source = source
-                    if device_uuids is None:
-                        return GpuSnapshot(
-                            None, utc_now(), queried.measurements
-                        )
-                    scopes = {
-                        device.uuid: "physical_gpu"
-                        for device in queried.gpus
-                        if device.uuid
-                    }
-                    scopes.update(
-                        {
-                            device.uuid: "mig_partition"
-                            for device in queried.mig_partitions
-                            if device.uuid
-                        }
-                    )
-                    measurements, missing = _select_snapshot_measurements(
-                        queried.measurements,
-                        device_uuids,
-                        set(scopes),
-                        selected,
-                        {
-                            field_name: field_definition(field_name)
-                            for field_name in selected
-                        },
-                        scopes,
-                        source,
-                    )
-                    errors = [
-                        f"device {uuid} absent from fresh NVIDIA query"
-                        for uuid in missing
-                    ]
-                    return GpuSnapshot(None, utc_now(), measurements, errors)
+                    queried = None
 
-    if device_uuids is None:
-        return GpuSnapshot(None, utc_now(), [], [error])
-    measurements, _ = _select_snapshot_measurements(
-        [],
-        device_uuids,
-        set(),
-        selected,
-        {
-            field_name: field_definition(field_name)
-            for field_name in selected
-        },
-        {},
-        source,
-        unavailable_reason=error,
+    measurements, errors = query_result_to_snapshot_parts(
+        queried,
+        source=source,
+        fields=selected,
+        device_uuids=device_uuids,
+        query_error=error,
     )
-    return GpuSnapshot(None, utc_now(), measurements, [error])
+    return GpuSnapshot(None, utc_now(), measurements, errors)

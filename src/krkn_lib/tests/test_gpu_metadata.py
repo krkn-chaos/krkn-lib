@@ -3,7 +3,7 @@
 from types import SimpleNamespace as Obj
 import unittest
 
-from krkn_lib.gpu.inventory import _gpu_resource, _resource_count
+from krkn_lib.gpu.inventory import node_from_kubernetes
 from krkn_lib.gpu.metadata import (
     GpuPodCandidate,
     list_gpu_nodes,
@@ -13,7 +13,7 @@ from krkn_lib.gpu.metadata import (
 
 def node(name, capacity=None, allocatable=None):
     return Obj(
-        metadata=Obj(name=name),
+        metadata=Obj(name=name, uid=None, labels={}),
         status=Obj(capacity=capacity or {}, allocatable=allocatable or {}),
     )
 
@@ -81,7 +81,7 @@ class GpuMetadataTests(unittest.TestCase):
             Api(), "accelerated=true", resource_name="example.com/accelerator"
         )
 
-        self.assertEqual(names, ["capacity-fallback", "custom", "mig"])
+        self.assertEqual(names, ["capacity-fallback", "nonstandard", "custom", "mig"])
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["label_selector"], "accelerated=true")
         self.assertEqual(calls[0]["limit"], 500)
@@ -91,7 +91,7 @@ class GpuMetadataTests(unittest.TestCase):
     def test_ready_only_excludes_unreachable_gpu_nodes(self):
         nodes = []
         for name, state in (("ready", "True"), ("unknown", "Unknown"), ("down", "False")):
-            item = node(name, allocatable={"nvidia.com/gpu": "1"})
+            item = node(name, allocatable={"nvidia.com/gpu.other": "1"})
             item.status.conditions = [Obj(type="Ready", status=state)]
             nodes.append(item)
         nodes.append(node("no-condition", allocatable={"nvidia.com/gpu": "1"}))
@@ -200,16 +200,24 @@ class GpuMetadataTests(unittest.TestCase):
             list_gpu_nodes(Api(), "")
 
     def test_resource_normalization_is_shared_with_inventory(self):
-        self.assertTrue(_gpu_resource("nvidia.com/gpu.shared"))
-        self.assertTrue(_gpu_resource("nvidia.com/gpu.other"))
-        self.assertTrue(_gpu_resource("nvidia.com/mig-1g.10gb"))
-        self.assertFalse(_gpu_resource("nvidia.com/hostdev"))
-        count = _resource_count(
-            "nvidia.com/gpu", {"nvidia.com/gpu": "9007199254740993"},
-            {"nvidia.com/gpu": "0"}
+        source = node(
+            "gpu",
+            capacity={
+                "nvidia.com/gpu.other": "9007199254740993",
+                "nvidia.com/gpu.shared": "1",
+                "nvidia.com/mig-1g.10gb": "1",
+                "nvidia.com/hostdev": "1",
+            },
+            allocatable={"nvidia.com/gpu.other": "0"},
         )
-        self.assertEqual(count.capacity, 9007199254740993)
-        self.assertEqual(count.allocatable, 0)
+        inventory = node_from_kubernetes(source, [], False, None)
+        counts = {resource.name: resource for resource in inventory.resources}
+        self.assertEqual(
+            set(counts),
+            {"nvidia.com/gpu.other", "nvidia.com/gpu.shared", "nvidia.com/mig-1g.10gb"},
+        )
+        self.assertEqual(counts["nvidia.com/gpu.other"].capacity, 9007199254740993)
+        self.assertEqual(counts["nvidia.com/gpu.other"].allocatable, 0)
 
 
 if __name__ == "__main__":

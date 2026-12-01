@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 
 from kubernetes import client
 
-from .metadata import is_gpu_resource, normalize_count
+from .metadata import normalize_count
 
 from .models import (
     Availability,
@@ -22,6 +22,7 @@ from .models import (
     utc_now,
 )
 from .parsers import NvidiaQuery
+from .resources import is_gpu_resource
 
 _ROLES = {
     "nvidia-driver": "driver",
@@ -49,10 +50,6 @@ def _resource_count(
         capacity=integer(capacity.get(name)),
         allocatable=integer(allocatable.get(name)),
     )
-
-
-def _gpu_resource(name: str) -> bool:
-    return is_gpu_resource(name)
 
 
 def _relevant_labels(labels: Mapping[str, str]) -> dict[str, str]:
@@ -248,7 +245,7 @@ def node_from_kubernetes(
     names = sorted(
         name
         for name in set(capacity) | set(allocatable)
-        if _gpu_resource(name)
+        if is_gpu_resource(name)
     )
     resources = [
         _resource_count(name, capacity, allocatable) for name in names

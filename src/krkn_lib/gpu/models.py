@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -265,13 +265,13 @@ class GpuSnapshot(JsonRecord):
 
 def _select_snapshot_measurements(
     measurements: list[Measurement],
-    device_uuids: Sequence[str],
+    device_uuids: Collection[str],
     available_device_uuids: set[str],
     fields: set[str],
     field_metadata: Mapping[str, tuple[str | None, str]],
     device_scopes: Mapping[str, str],
     source: str,
-    unavailable_reason: str = "device absent from fresh NVIDIA query",
+    unavailable_reason: str,
 ) -> tuple[list[Measurement], list[str]]:
     """Select UUIDs and represent missing devices/fields without discarding
     their distinct availability statuses."""
