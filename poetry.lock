@@ -435,7 +435,7 @@ version = "7.13.2"
 description = "Code coverage measurement for Python"
 optional = false
 python-versions = ">=3.10"
-groups = ["main"]
+groups = ["test"]
 files = [
     {file = "coverage-7.13.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:f4af3b01763909f477ea17c962e2cca8f39b350a4e46e3a30838b2c12e31b81b"},
     {file = "coverage-7.13.2-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:36393bd2841fa0b59498f75466ee9bdec4f770d3254f031f23e8fd8e140ffdd2"},
@@ -2694,4 +2694,4 @@ gpu = ["nvidia-ml-py"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "b471fad5d1683550aad13dae04937d9fb537259140466fbf4dc4ff55d81454b3"
+content-hash = "e57b7f62e0245b677c62f04fabee47ddc418710c13b3359b0b672159e74e246c"
