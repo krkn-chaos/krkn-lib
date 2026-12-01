@@ -3914,7 +3914,10 @@ class KrknKubernetes:
         :param pod_namespace: namespace of the Pod associated with the PID
         :param pod_container_id: container id of Pod associated with the PID
 
-        :return: list of pids None.
+        :return: list of PIDs whose network namespace differs from the
+            node host namespace (supervisor processes like conmon are
+            excluded), or None when no PID matches or when no PID can be
+            verified as outside the host network namespace.
         """
 
         if not self.check_if_pod_exists(base_pod_name, base_pod_namespace):
@@ -3940,11 +3943,39 @@ class KrknKubernetes:
             base_pod_namespace,
             base_pod_container_name,
         )
-        if pids:
-            pids_list = pids.split("\n")
-            pids_list = list(filter(None, pids_list))
-            return pids_list
-        return None
+        if not pids:
+            return None
+        pids_list = pids.split("\n")
+        pids_list = list(filter(None, pids_list))
+
+        # The cgroup grep matches supervisor processes (e.g. conmon) that
+        # belong to the container's cgroup but run in the HOST network
+        # namespace. nsenter-ing them would apply network rules to the
+        # node itself, so only keep PIDs whose network namespace differs
+        # from init's (PID 1).
+        filter_cmd = (
+            'for p in {}; do '
+            '[ "$(readlink /proc/$p/ns/net 2>/dev/null)" '
+            '!= "$(readlink /proc/1/ns/net 2>/dev/null)" ] && echo $p; done'
+        ).format(" ".join(pids_list))
+        filtered = self.exec_cmd_in_pod(
+            [filter_cmd],
+            base_pod_name,
+            base_pod_namespace,
+            base_pod_container_name,
+        )
+        filtered_list = list(filter(None, filtered.split("\n"))) if filtered else []
+        if not filtered_list:
+            # Fail closed: either every cgroup-matched process is in the
+            # host network namespace (e.g. a host-networked target pod, or
+            # only supervisors like conmon remain after a container
+            # restart), or namespace inspection (readlink) is unavailable
+            # in the helper image. Returning the unfiltered list here would
+            # let callers nsenter into host-netns PIDs and apply network
+            # rules to the node itself, so return None and let callers
+            # fail the scenario instead.
+            return None
+        return filtered_list
 
     def list_pod_network_interfaces(
         self, pod_name: str, namespace: str, container_name: str = None
