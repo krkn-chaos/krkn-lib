@@ -11,6 +11,7 @@ from dataclasses import replace
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from ._snapshot import device_scopes, query_result_to_snapshot_parts
 from .models import (
     Availability,
     Conflict,
@@ -28,10 +29,10 @@ from .inventory import (
     node_from_kubernetes,
     stack_components,
 )
+from .metadata import _node_ready_status
 from .nvml import LocalNvmlSource
 from .parsers import (
     NvidiaQuery,
-    field_definition,
     parse_device_list,
     parse_gpu_xml,
     parse_topology,
@@ -42,22 +43,6 @@ from .reader import AccessPod, GpuQueryReader, KubernetesPodReader, QueryResult
 _GPU_QUERY = ("nvidia-smi", "-q", "-x")
 _GPU_LIST = ("nvidia-smi", "-L")
 _GPU_TOPOLOGY = ("nvidia-smi", "topo", "-m")
-
-
-def _device_scopes(node: GpuNode) -> dict[str, str]:
-    scopes = {
-        device.uuid: "physical_gpu"
-        for device in node.physical_gpus
-        if device.uuid
-    }
-    scopes.update(
-        {
-            device.uuid: "mig_partition"
-            for device in node.mig_partitions
-            if device.uuid
-        }
-    )
-    return scopes
 
 
 def _snapshot_targets(
@@ -94,34 +79,6 @@ def _snapshot_targets(
         f"device {uuid} absent from inventory" for uuid in sorted(wanted)
     )
     return targets, errors
-
-
-def _measurements_with_status(
-    device_uuid: str,
-    scope: str,
-    fields: set[str],
-    source: str,
-    status: Availability,
-    reason: str,
-) -> list[Measurement]:
-    result = []
-    for field_name in sorted(fields):
-        unit, value_type = field_definition(field_name)
-        result.append(
-            Measurement(
-                device_uuid=device_uuid,
-                scope=scope,
-                field=field_name,
-                value=None,
-                unit=unit,
-                value_type=value_type,
-                source=source,
-                observed_at=utc_now(),
-                status=status,
-                reason=reason,
-            )
-        )
-    return result
 
 
 def _error(exc: Exception) -> str:
@@ -445,6 +402,11 @@ class NvidiaGpuInspector:
                     self.operator_namespace,
                 )
                 if is_candidate(node, known, selected):
+                    ready = _node_ready_status(source.status)
+                    if ready in ("False", "Unknown") and node.name != self.local_node_name:
+                        node.status = node.topology_status = Availability.UNAVAILABLE
+                        node.reason = node.topology_reason = f"Kubernetes node Ready={ready}"
+                        node.stack.tools["nvidia-smi"] = Availability.UNAVAILABLE
                     nodes[node.name] = node
         except Exception as exc:
             errors.append(_error(exc))
@@ -543,85 +505,36 @@ class NvidiaGpuInspector:
         if not uuids:
             return [], [f"node {name} has no known GPU device UUIDs"]
 
-        scopes = _device_scopes(node)
+        local = name == self.local_node_name and self.nvml_source is not None
+        source = "nvml" if local else "pod-exec"
+        queried = None
+        error = None
         try:
-            if name == self.local_node_name and self.nvml_source is not None:
+            if local:
                 queried = self._collect_nvml(fields, deadline)
-                source = "nvml"
             else:
                 response = self._query(name, _GPU_QUERY, deadline)
+                source = response.source
                 if not response.succeeded:
                     raise RuntimeError(
                         response.stderr
                         or f"nvidia-smi exited {response.exit_code}"
                     )
                 queried = parse_gpu_xml(response.stdout, fields)
-                source = response.source
-
-            for measurement in queried.measurements:
-                if source not in measurement.source:
-                    measurement.source = f"{source}:{measurement.source}"
-            present = {
-                (item.device_uuid, item.field)
-                for item in queried.measurements
-            }
-            fresh_uuids = {
-                item.uuid
-                for item in [*queried.gpus, *queried.mig_partitions]
-                if item.uuid
-            }
-            measurements = [
-                item
-                for item in queried.measurements
-                if item.device_uuid in uuids
-            ]
-            errors: list[str] = []
-            for uuid in sorted(uuids):
-                missing_device = uuid not in fresh_uuids
-                if missing_device:
-                    errors.append(
-                        f"{name}: device {uuid} absent from fresh NVIDIA query"
-                    )
-                missing_fields = {
-                    field_name
-                    for field_name in fields
-                    if (uuid, field_name) not in present
-                }
-                measurements.extend(
-                    _measurements_with_status(
-                        uuid,
-                        scopes.get(uuid, "physical_gpu"),
-                        missing_fields,
-                        source,
-                        (
-                            Availability.UNAVAILABLE
-                            if missing_device
-                            else Availability.UNKNOWN
-                        ),
-                        (
-                            "device absent from fresh NVIDIA query"
-                            if missing_device
-                            else "field absent for selected device"
-                        ),
-                    )
-                )
-            return measurements, errors
         except Exception as exc:
-            reason = _error(exc)
-            source = "nvml" if name == self.local_node_name else "pod-exec"
-            measurements = []
-            for uuid in sorted(uuids):
-                measurements.extend(
-                    _measurements_with_status(
-                        uuid,
-                        scopes.get(uuid, "physical_gpu"),
-                        fields,
-                        source,
-                        Availability.UNAVAILABLE,
-                        reason,
-                    )
-                )
-            return measurements, [f"{name}: {reason}"]
+            error = _error(exc)
+
+        measurements, errors = query_result_to_snapshot_parts(
+            queried,
+            source=source,
+            fields=fields,
+            device_uuids=uuids,
+            known_device_scopes=device_scopes(
+                node.physical_gpus, node.mig_partitions
+            ),
+            query_error=error,
+        )
+        return measurements, [f"{name}: {error}" for error in errors]
 
     def snapshot(
         self,

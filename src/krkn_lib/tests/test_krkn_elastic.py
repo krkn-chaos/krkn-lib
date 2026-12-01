@@ -2,13 +2,170 @@ import datetime
 import os
 import time
 import uuid
+import unittest
 from unittest import mock
 
+from elasticsearch import AuthorizationException, NotFoundError, RequestError
+from opensearchpy import NotFoundError as OpenSearchNotFoundError
+
 from krkn_lib.elastic.krkn_elastic import KrknElastic
-from krkn_lib.models.elastic.models import ElasticAlert, ElasticMetric
-from krkn_lib.models.telemetry import ChaosRunTelemetry
+from krkn_lib.models.elastic.models import (
+    ElasticAlert,
+    ElasticChaosRunTelemetry,
+    ElasticMetric,
+)
+from krkn_lib.gpu import GpuScenarioTelemetry
+from krkn_lib.models.telemetry import ChaosRunTelemetry, ScenarioTelemetry
 from krkn_lib.tests import BaseTest
 from krkn_lib.utils import SafeLogger
+
+
+class TestKrknElasticTelemetry(unittest.TestCase):
+    def setUp(self):
+        self.client = KrknElastic.__new__(KrknElastic)
+        self.client.safe_logger = mock.Mock(spec=SafeLogger)
+        self.client.es = mock.Mock()
+        self.indices = self.client.es.indices
+
+    def test_index_mapping_keeps_gpu_telemetry_in_source_only(self):
+        mapping = ElasticChaosRunTelemetry.index_mapping()
+        scenarios = mapping["properties"]["scenarios"]
+        self.assertEqual(scenarios["type"], "nested")
+        self.assertEqual(
+            scenarios["properties"]["gpu"], {"type": "object", "enabled": False}
+        )
+
+    def test_prepare_creates_new_index_with_canonical_mapping(self):
+        for not_found in (NotFoundError, OpenSearchNotFoundError):
+            with self.subTest(backend=not_found.__module__):
+                self.indices.create.reset_mock()
+                self.indices.get.side_effect = not_found(404, "missing", {})
+                self.client.prepare_telemetry_index("runs")
+                self.indices.create.assert_called_once_with(
+                    index="runs",
+                    body={"mappings": ElasticChaosRunTelemetry.index_mapping()},
+                )
+
+    def test_prepare_updates_only_the_write_index_of_an_alias(self):
+        self.indices.get.return_value = {
+            "runs-1": {
+                "aliases": {"runs": {"is_write_index": False}},
+                "mappings": {"properties": {"scenarios": {"type": "object"}}},
+            },
+            "runs-2": {
+                "aliases": {"runs": {"is_write_index": True}},
+                "mappings": {"properties": {"scenarios": {"type": "nested"}}},
+            },
+        }
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.indices.put_mapping.assert_called_once_with(
+            index="runs-2",
+            body={"properties": {"scenarios": {
+                "type": "nested",
+                "properties": {"gpu": {"type": "object", "enabled": False}},
+            }}},
+        )
+
+    def test_prepare_adds_scenarios_mapping_when_missing(self):
+        self.indices.get.return_value = {"runs": {"mappings": {}}}
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        scenarios = self.indices.put_mapping.call_args.kwargs["body"]["properties"]["scenarios"]
+        self.assertEqual(scenarios["type"], "nested")
+        self.assertFalse(scenarios["properties"]["gpu"]["enabled"])
+
+    def test_prepare_rejects_incompatible_mappings_only_for_gpu(self):
+        for scenarios in (
+            {"type": "object"},
+            {"type": "nested", "properties": {"gpu": {"type": "object"}}},
+        ):
+            with self.subTest(scenarios=scenarios):
+                self.indices.get.return_value = {
+                    "runs": {"mappings": {"properties": {"scenarios": scenarios}}}
+                }
+                self.client.prepare_telemetry_index("runs")
+                with self.assertRaisesRegex(ValueError, "use a new index"):
+                    self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.indices.put_mapping.assert_not_called()
+
+    def test_prepare_checks_index_created_by_concurrent_runner(self):
+        self.indices.get.side_effect = [
+            NotFoundError(404, "missing", {}),
+            {"runs": {"mappings": ElasticChaosRunTelemetry.index_mapping()}},
+        ]
+        self.indices.create.side_effect = RequestError(
+            400, "resource_already_exists_exception", {}
+        )
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.assertEqual(self.indices.get.call_count, 2)
+        self.indices.put_mapping.assert_not_called()
+
+    def test_prepare_does_not_ignore_a_denied_mapping_update(self):
+        self.indices.get.return_value = {"runs": {"mappings": {}}}
+        self.indices.put_mapping.side_effect = AuthorizationException(
+            403, "denied", {}
+        )
+        with self.assertRaises(AuthorizationException):
+            self.client.prepare_telemetry_index("runs", require_gpu=True)
+
+    def test_push_gpu_telemetry_when_startup_cannot_inspect_mapping(self):
+        self.indices.get.side_effect = AuthorizationException(403, "denied", {})
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.client.es = mock.Mock(spec=["index"])
+        run = ChaosRunTelemetry()
+        scenario = ScenarioTelemetry()
+        scenario.gpu = GpuScenarioTelemetry(fault_type="vram-pressure")
+        run.scenarios.append(scenario)
+
+        self.assertGreaterEqual(self.client.push_telemetry(run, "runs"), 0)
+        self.client.es.index.assert_called_once()
+        self.assertEqual(
+            self.client.es.index.call_args.kwargs["body"]["scenarios"][0]["gpu"],
+            scenario.gpu.to_dict(),
+        )
+
+    @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
+    @mock.patch("krkn_lib.elastic.krkn_elastic.Elasticsearch")
+    def test_push_telemetry_exception_logs_error_not_info(
+        self, mock_es_class, mock_requests_get
+    ):
+        response = mock_requests_get.return_value
+        response.status_code = 200
+        response.json.return_value = {"version": {"number": "7.17"}}
+        mock_es_instance = mock_es_class.return_value
+        mock_es_instance.index.side_effect = Exception("timeout")
+        mock_logger = mock.Mock(spec=SafeLogger)
+        client = KrknElastic(mock_logger, "http://localhost", 9200)
+
+        self.assertEqual(
+            client.push_telemetry(ChaosRunTelemetry(), "test-index"), -1
+        )
+        mock_es_instance.index.assert_called_once()
+        mock_logger.error.assert_called_once()
+        self.assertIn("timeout", mock_logger.error.call_args.args[0])
+        for call in mock_logger.info.call_args_list:
+            self.assertNotIn("timeout", call.args[0])
+
+    @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
+    @mock.patch("krkn_lib.elastic.krkn_elastic.OpenSearch")
+    @mock.patch("krkn_lib.elastic.krkn_elastic.OPENSEARCH_AVAILABLE", True)
+    def test_opensearch_push_telemetry(
+        self, mock_opensearch_class, mock_requests_get
+    ):
+        response = mock_requests_get.return_value
+        response.status_code = 200
+        response.json.return_value = {"version": {"distribution": "opensearch"}}
+        mock_client = mock_opensearch_class.return_value
+        client = KrknElastic(SafeLogger(), "https://opensearch.example.com", 9200)
+        run = ChaosRunTelemetry()
+        run.run_uuid = "test-run"
+        index = "test-opensearch-telemetry"
+
+        self.assertGreaterEqual(client.push_telemetry(run, index), 0)
+        mock_client.index.assert_called_once()
+        self.assertEqual(mock_client.index.call_args.kwargs["index"], index)
+        self.assertEqual(
+            mock_client.index.call_args.kwargs["body"]["run_uuid"], run.run_uuid
+        )
 
 
 class TestKrknElastic(BaseTest):
@@ -254,50 +411,6 @@ class TestKrknElastic(BaseTest):
         mock_logger.error.assert_called()
         mock_print.assert_not_called()
 
-    @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
-    @mock.patch("krkn_lib.elastic.krkn_elastic.Elasticsearch")
-    def test_push_telemetry_exception_logs_error_not_info(
-        self, mock_es_class, mock_requests_get
-    ):
-        """push_telemetry exception is logged at error level, not info."""
-        mock_response = mock.MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "version": {"number": "7.17"},
-            "tagline": "You Know, for Search",
-        }
-        mock_requests_get.return_value = mock_response
-
-        mock_es_instance = mock.MagicMock()
-        mock_es_instance.index.side_effect = Exception("timeout")
-        mock_es_class.return_value = mock_es_instance
-
-        mock_logger = mock.MagicMock(spec=SafeLogger)
-        client = KrknElastic(mock_logger, "http://localhost", 9200)
-
-        run_uuid = str(uuid.uuid4())
-        telemetry = ChaosRunTelemetry(
-            json_dict=self.get_ChaosRunTelemetry_json(run_uuid)
-        )
-        result = client.push_telemetry(telemetry, "test-index")
-
-        self.assertEqual(result, -1)
-        # error must be called, info must NOT be called for the push failure
-        error_messages = [
-            str(call) for call in mock_logger.error.call_args_list
-        ]
-        self.assertTrue(
-            any("timeout" in m for m in error_messages),
-            "Expected exception message in error log",
-        )
-        info_messages = [
-            str(call) for call in mock_logger.info.call_args_list
-        ]
-        self.assertFalse(
-            any("timeout" in m for m in info_messages),
-            "Exception message must not appear in info log",
-        )
-
 
 class TestKrknElasticOpenSearch(BaseTest):
     """Test suite for OpenSearch backend support using mocks"""
@@ -448,55 +561,6 @@ class TestKrknElasticOpenSearch(BaseTest):
         call_args = mock_client.index.call_args
         self.assertEqual(call_args[1]["index"], index)
         self.assertIn("body", call_args[1])
-
-    @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
-    @mock.patch("krkn_lib.elastic.krkn_elastic.OpenSearch")
-    @mock.patch("krkn_lib.elastic.krkn_elastic.OPENSEARCH_AVAILABLE", True)
-    def test_opensearch_push_telemetry(
-        self, mock_opensearch_class, mock_requests_get
-    ):
-        """Test push telemetry with OpenSearch backend"""
-        # Mock auto-detection
-        mock_response = mock.MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "version": {"distribution": "opensearch"}
-        }
-        mock_requests_get.return_value = mock_response
-
-        mock_client = mock.MagicMock()
-        mock_opensearch_class.return_value = mock_client
-
-        client = KrknElastic(
-            SafeLogger(),
-            "https://test-opensearch.example.com",
-            9200,
-        )
-
-        run_uuid = str(uuid.uuid4())
-        index = "test-opensearch-telemetry"
-        example_data = self.get_ChaosRunTelemetry_json(run_uuid)
-        telemetry = ChaosRunTelemetry(json_dict=example_data)
-
-        # Mock the ElasticChaosRunTelemetry and index method
-        with mock.patch(
-            "krkn_lib.elastic.krkn_elastic.ElasticChaosRunTelemetry"
-        ) as mock_elastic_chaos:
-            mock_elastic_instance = mock.MagicMock()
-            mock_elastic_instance.to_dict.return_value = {"test": "data"}
-            mock_elastic_chaos.return_value = mock_elastic_instance
-
-            mock_client.index.return_value = {"result": "created"}
-
-            res = client.push_telemetry(telemetry, index)
-            self.assertNotEqual(res, -1)
-
-            # Verify to_dict was called and index was called
-            mock_elastic_instance.to_dict.assert_called_once()
-            mock_client.index.assert_called_once()
-            call_args = mock_client.index.call_args
-            self.assertEqual(call_args[1]["index"], index)
-            self.assertEqual(call_args[1]["body"], {"test": "data"})
 
     @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
     @mock.patch("krkn_lib.elastic.krkn_elastic.OpenSearch")
