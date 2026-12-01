@@ -50,9 +50,11 @@ class KrknKubernetesPodPidsUnitTests(unittest.TestCase):
         self.assertIn("29892", filter_cmd)
         self.assertIn("29894", filter_cmd)
 
-    def test_all_pids_filtered_returns_raw_list(self):
-        """When no PID survives the filter (all host-netns, or readlink
-        unavailable), fall back to the raw list rather than None."""
+    def test_all_pids_filtered_returns_none(self):
+        """When no PID survives the netns filter (all host-netns, e.g. a
+        host-networked target pod, or readlink unavailable in the helper
+        image), fail closed: return None instead of the raw list so
+        callers cannot nsenter into unverified host-netns PIDs."""
         with patch.object(self.lib_k8s, "check_if_pod_exists") as mock_exists, \
              patch.object(self.lib_k8s, "exec_cmd_in_pod") as mock_exec:
             self._mock_exists(mock_exists)
@@ -62,7 +64,7 @@ class KrknKubernetesPodPidsUnitTests(unittest.TestCase):
                 "helper", "ns", "helper-ctr", "target", "ns", "abc123"
             )
 
-        self.assertEqual(pids, ["29892", "29894"])
+        self.assertIsNone(pids)
 
     def test_no_cgroup_match_returns_none(self):
         with patch.object(self.lib_k8s, "check_if_pod_exists") as mock_exists, \

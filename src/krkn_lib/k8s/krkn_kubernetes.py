@@ -3916,7 +3916,8 @@ class KrknKubernetes:
 
         :return: list of PIDs whose network namespace differs from the
             node host namespace (supervisor processes like conmon are
-            excluded), or None when no PID matches.
+            excluded), or None when no PID matches or when no PID can be
+            verified as outside the host network namespace.
         """
 
         if not self.check_if_pod_exists(base_pod_name, base_pod_namespace):
@@ -3963,14 +3964,18 @@ class KrknKubernetes:
             base_pod_namespace,
             base_pod_container_name,
         )
-        if filtered:
-            filtered_list = list(filter(None, filtered.split("\n")))
-            if filtered_list:
-                return filtered_list
-        # no PID survived the netns filter (either every matching process
-        # is host-networked, or readlink is unavailable): return the raw
-        # list so callers can decide how to fail
-        return pids_list
+        filtered_list = list(filter(None, filtered.split("\n"))) if filtered else []
+        if not filtered_list:
+            # Fail closed: either every cgroup-matched process is in the
+            # host network namespace (e.g. a host-networked target pod, or
+            # only supervisors like conmon remain after a container
+            # restart), or namespace inspection (readlink) is unavailable
+            # in the helper image. Returning the unfiltered list here would
+            # let callers nsenter into host-netns PIDs and apply network
+            # rules to the node itself, so return None and let callers
+            # fail the scenario instead.
+            return None
+        return filtered_list
 
     def list_pod_network_interfaces(
         self, pod_name: str, namespace: str, container_name: str = None
