@@ -172,18 +172,19 @@ class NvidiaGpuInspector:
             local_node_name=local_node_name,
         )
 
-    def _pods(
-        self, timeout_seconds: float
-    ) -> tuple[list[client.V1Pod], str | None]:
+    def _pods(self, deadline: float) -> tuple[list[client.V1Pod], str | None]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return [], "discovery deadline exceeded"
         try:
             if self.operator_namespace:
                 response = self.core_api.list_namespaced_pod(
                     self.operator_namespace,
-                    _request_timeout=timeout_seconds,
+                    _request_timeout=remaining,
                 )
             else:
                 response = self.core_api.list_pod_for_all_namespaces(
-                    _request_timeout=timeout_seconds
+                    _request_timeout=remaining
                 )
             return response.items, None
         except Exception as exc:
@@ -256,8 +257,7 @@ class NvidiaGpuInspector:
             node.topology_status = Availability.UNAVAILABLE
             node.topology_reason = _error(exc)
 
-    def _enrich_node(self, node: GpuNode, timeout_seconds: float) -> None:
-        deadline = time.monotonic() + timeout_seconds
+    def _enrich_node(self, node: GpuNode, deadline: float) -> None:
         try:
             local = (
                 node.name == self.local_node_name
@@ -281,6 +281,8 @@ class NvidiaGpuInspector:
                 if list_response.succeeded:
                     listed = parse_device_list(list_response.stdout)
                 else:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("discovery deadline exceeded")
                     node.conflicts.append(
                         Conflict(
                             field="device_list",
@@ -290,6 +292,8 @@ class NvidiaGpuInspector:
                             ),
                         )
                     )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("discovery deadline exceeded")
             if not queried.gpus:
                 raise RuntimeError("NVIDIA query reported no physical GPUs")
             node.stack.driver_version = queried.driver_version
@@ -341,6 +345,11 @@ class NvidiaGpuInspector:
                     )
                 )
             self._enrich_topology(node, deadline)
+            if (
+                node.topology_status == Availability.UNAVAILABLE
+                and time.monotonic() >= deadline
+            ):
+                raise TimeoutError("discovery deadline exceeded")
         except Exception as exc:
             node.status = Availability.UNAVAILABLE
             node.reason = _error(exc)
@@ -366,6 +375,7 @@ class NvidiaGpuInspector:
             and known_inventory.context != self.context
         ):
             raise ValueError("known inventory belongs to a different context")
+        deadline = time.monotonic() + timeout_seconds
         selected = set(node_names or [])
         known = {
             node.name: node
@@ -374,22 +384,29 @@ class NvidiaGpuInspector:
             )
             if node_names is None or node.name in selected
         }
-        pods, pod_error = self._pods(timeout_seconds)
+        pods, pod_error = self._pods(deadline)
         components = stack_components(pods)
         errors = [pod_error] if pod_error else []
         nodes: dict[str, GpuNode] = {}
         try:
             if node_names is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("discovery deadline exceeded")
                 sources = self.core_api.list_node(
-                    _request_timeout=timeout_seconds
+                    _request_timeout=remaining
                 ).items
             else:
                 sources = []
                 for name in sorted(selected):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        errors.append("discovery deadline exceeded")
+                        break
                     try:
                         sources.append(
                             self.core_api.read_node(
-                                name, _request_timeout=timeout_seconds
+                                name, _request_timeout=remaining
                             )
                         )
                     except Exception as exc:
@@ -410,6 +427,7 @@ class NvidiaGpuInspector:
                     nodes[node.name] = node
         except Exception as exc:
             errors.append(_error(exc))
+        expired = time.monotonic() >= deadline
         for name in selected | set(known):
             if name not in nodes:
                 if name in known:
@@ -417,7 +435,11 @@ class NvidiaGpuInspector:
                         known[name],
                         status=Availability.UNAVAILABLE,
                         reason=(
-                            "node metadata unavailable in current discovery"
+                            "discovery deadline exceeded"
+                            if expired
+                            else (
+                                "node metadata unavailable in current discovery"
+                            )
                         ),
                     )
                 else:
@@ -427,11 +449,15 @@ class NvidiaGpuInspector:
                         labels={},
                         resources=[],
                         status=Availability.UNAVAILABLE,
-                        reason="node metadata unavailable",
+                        reason=(
+                            "discovery deadline exceeded"
+                            if expired
+                            else "node metadata unavailable"
+                        ),
                     )
         for node in nodes.values():
             if node.status != Availability.UNAVAILABLE:
-                self._enrich_node(node, timeout_seconds)
+                self._enrich_node(node, deadline)
         return GpuInventory(
             context=self.context,
             observed_at=utc_now(),
@@ -451,6 +477,7 @@ class NvidiaGpuInspector:
 
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
+        deadline = time.monotonic() + timeout_seconds
         result = WorkloadMapping(
             namespace=namespace,
             pod_name=pod_name,
@@ -459,24 +486,39 @@ class NvidiaGpuInspector:
             context=self.context,
         )
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("workload resolution deadline exceeded")
             pod = self.core_api.read_namespaced_pod(
-                pod_name, namespace, _request_timeout=timeout_seconds
+                pod_name, namespace, _request_timeout=remaining
             )
             result.node_name = pod.spec.node_name
-            response = self.reader.query_container(
-                namespace,
-                pod_name,
-                container_name,
-                _GPU_LIST,
-                timeout_seconds,
-            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("workload resolution deadline exceeded")
+            if type(self.reader) is KubernetesPodReader:
+                response = self.reader.query_container(
+                    namespace,
+                    pod_name,
+                    container_name,
+                    _GPU_LIST,
+                    remaining,
+                    _pod=pod,
+                )
+            else:
+                response = self.reader.query_container(
+                    namespace, pod_name, container_name, _GPU_LIST, remaining
+                )
             if not response.succeeded:
                 result.status = Availability.UNKNOWN
                 result.reason = response.stderr or "container GPU query failed"
                 return result
             gpus, mig = parse_device_list(response.stdout)
             result.parent_gpu_uuids = [gpu.uuid for gpu in gpus if gpu.uuid]
-            visible = mig if mig else gpus
+            mig_parent_uuids = {part.parent_uuid for part in mig if part.uuid}
+            visible = mig + [
+                gpu for gpu in gpus if gpu.uuid not in mig_parent_uuids
+            ]
             result.visible_device_uuids = [
                 item.uuid for item in visible if item.uuid
             ]

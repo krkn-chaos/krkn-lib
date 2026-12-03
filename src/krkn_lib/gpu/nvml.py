@@ -275,26 +275,36 @@ class LocalNvmlSource:
             "nvmlDeviceGetSupportedMemoryClocks", handle
         )
         if clock_status == Availability.AVAILABLE:
+            clock_status = Availability.UNKNOWN
+            clock_reason = "usable supported clock pair not reported"
             if memory_clocks:
-                graphics_clocks, clock_status, clock_reason = self._call(
-                    "nvmlDeviceGetSupportedGraphicsClocks",
-                    handle,
-                    memory_clocks[0],
-                )
-                if clock_status == Availability.AVAILABLE:
-                    if graphics_clocks:
+                all_unsupported = True
+                for memory_clock in memory_clocks:
+                    graphics_clocks, status, reason = self._call(
+                        "nvmlDeviceGetSupportedGraphicsClocks",
+                        handle,
+                        memory_clock,
+                    )
+                    if status == Availability.AVAILABLE and graphics_clocks:
+                        clock_status = Availability.AVAILABLE
                         clock_reason = (
                             "supported clock pair reported; "
                             "write permission not checked"
                         )
-                    else:
-                        clock_status = Availability.UNKNOWN
-                        clock_reason = (
-                            "usable supported clock pair not reported"
-                        )
-            else:
-                clock_status = Availability.UNKNOWN
-                clock_reason = "usable supported clock pair not reported"
+                        break
+                    if status != Availability.UNSUPPORTED:
+                        all_unsupported = False
+                    if status == Availability.UNAVAILABLE:
+                        clock_status, clock_reason = status, reason
+                    elif (
+                        status == Availability.UNKNOWN
+                        and clock_status != Availability.UNAVAILABLE
+                    ):
+                        clock_reason = reason
+                else:
+                    if all_unsupported:
+                        clock_status = Availability.UNSUPPORTED
+                        clock_reason = "NVML reports unsupported"
 
         return [
             Capability(

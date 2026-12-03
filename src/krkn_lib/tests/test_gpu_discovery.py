@@ -246,6 +246,140 @@ class GpuDiscoveryTests(unittest.TestCase):
         self.assertEqual(later.nodes[0].uid, "uid-gpu-node")
         self.assertEqual(later.nodes[0].status, Availability.UNAVAILABLE)
 
+    def test_discovery_shares_deadline_across_pod_and_node_lists(self):
+        clock = [0.0]
+        timeouts = []
+
+        def list_pods(**kwargs):
+            timeouts.append(("pods", kwargs["_request_timeout"]))
+            clock[0] += 2
+            return Obj(items=self.api.pods)
+
+        def list_nodes(**kwargs):
+            timeouts.append(("nodes", kwargs["_request_timeout"]))
+            clock[0] += 3
+            return Obj(items=list(self.api.nodes.values()))
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "list_pod_for_all_namespaces", side_effect=list_pods
+            ),
+            patch.object(self.api, "list_node", side_effect=list_nodes),
+            patch.object(
+                self.reader, "query_node", wraps=self.reader.query_node
+            ) as queries,
+        ):
+            inventory = self.inspector.discover_inventory(timeout_seconds=5)
+
+        self.assertEqual(timeouts, [("pods", 5), ("nodes", 3)])
+        queries.assert_not_called()
+        self.assertEqual(inventory.nodes[0].status, Availability.UNAVAILABLE)
+        self.assertIn("deadline", inventory.nodes[0].reason)
+
+    def test_discovery_shares_deadline_across_reads_and_node_queries(self):
+        self.api.nodes["second"] = node("second")
+        clock = [0.0]
+        read_timeouts = []
+        query_timeouts = []
+        original_read = self.api.read_node
+        original_query = self.reader.query_node
+
+        def list_pods(**kwargs):
+            clock[0] += 1
+            return Obj(items=self.api.pods)
+
+        def read_node(name, **kwargs):
+            read_timeouts.append((name, kwargs["_request_timeout"]))
+            clock[0] += 1
+            return original_read(name, **kwargs)
+
+        def query_node(name, command, timeout_seconds):
+            query_timeouts.append((name, command, timeout_seconds))
+            clock[0] += 2
+            return original_query(name, command, timeout_seconds)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "list_pod_for_all_namespaces", side_effect=list_pods
+            ),
+            patch.object(self.api, "read_node", side_effect=read_node),
+            patch.object(self.reader, "query_node", side_effect=query_node),
+        ):
+            inventory = self.inspector.discover_inventory(
+                node_names=["gpu-node", "second"], timeout_seconds=5
+            )
+
+        self.assertEqual(read_timeouts, [("gpu-node", 4), ("second", 3)])
+        self.assertEqual(
+            query_timeouts,
+            [("gpu-node", ("nvidia-smi", "-q", "-x"), 2)],
+        )
+        self.assertEqual(
+            [item.status for item in inventory.nodes],
+            [Availability.UNAVAILABLE, Availability.UNAVAILABLE],
+        )
+        self.assertTrue(
+            all("deadline" in item.reason for item in inventory.nodes)
+        )
+        self.assertEqual(inventory.nodes[0].conflicts, [])
+
+    def test_discovery_stops_selected_reads_when_deadline_expires(self):
+        clock = [0.0]
+
+        def list_pods(**kwargs):
+            clock[0] += 2
+            return Obj(items=self.api.pods)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "list_pod_for_all_namespaces", side_effect=list_pods
+            ),
+            patch.object(
+                self.api, "read_node", wraps=self.api.read_node
+            ) as reads,
+        ):
+            inventory = self.inspector.discover_inventory(
+                node_names=["gpu-node"], timeout_seconds=2
+            )
+
+        reads.assert_not_called()
+        self.assertEqual(inventory.nodes[0].status, Availability.UNAVAILABLE)
+        self.assertIn("deadline", inventory.nodes[0].reason)
+
+    def test_discovery_marks_node_unavailable_if_topology_hits_deadline(self):
+        clock = [0.0]
+        original_query = self.reader.query_node
+
+        def query_node(name, command, timeout_seconds):
+            clock[0] += 1
+            if command == ("nvidia-smi", "topo", "-m"):
+                return QueryResult("", "deadline exceeded", None, "fake", True)
+            return original_query(name, command, timeout_seconds)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(self.reader, "query_node", side_effect=query_node),
+        ):
+            inventory = self.inspector.discover_inventory(timeout_seconds=3)
+
+        self.assertEqual(inventory.nodes[0].status, Availability.UNAVAILABLE)
+        self.assertIn("deadline", inventory.nodes[0].reason)
+
     def test_mig_and_sharing_do_not_increase_physical_count(self):
         self.api.nodes["gpu-node"] = node(
             capacity={"nvidia.com/mig-1g.10gb": "4"},
@@ -286,6 +420,137 @@ class GpuDiscoveryTests(unittest.TestCase):
         missing = self.inspector.resolve_container("jobs", "worker", "trainer")
         self.assertEqual(missing.status, Availability.UNKNOWN)
         self.assertEqual(missing.visible_device_uuids, [])
+
+    def test_container_mapping_keeps_standalone_gpu_with_mig(self):
+        self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
+        self.reader.container_response = (
+            GPU_LIST + "GPU 1: NVIDIA H100 (UUID: GPU-bbbb)\n"
+        )
+
+        mapping = self.inspector.resolve_container("jobs", "worker", "trainer")
+
+        self.assertEqual(
+            mapping.visible_device_uuids, ["MIG-1111", "GPU-bbbb"]
+        )
+        self.assertEqual(mapping.status, Availability.AVAILABLE)
+
+    def test_container_mapping_passes_remaining_time_to_injected_reader(self):
+        self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
+        clock = [0.0]
+        read_pod = self.api.read_namespaced_pod
+
+        def timed_read(name, namespace, **kwargs):
+            self.assertEqual(kwargs["_request_timeout"], 5)
+            clock[0] += 2
+            return read_pod(name, namespace, **kwargs)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "read_namespaced_pod", side_effect=timed_read
+            ),
+            patch.object(
+                self.reader,
+                "query_container",
+                wraps=self.reader.query_container,
+            ) as query,
+        ):
+            mapping = self.inspector.resolve_container(
+                "jobs", "worker", "trainer", timeout_seconds=5
+            )
+
+        self.assertEqual(query.call_args.args[-1], 3)
+        self.assertEqual(mapping.node_name, "gpu-node")
+        self.assertEqual(mapping.status, Availability.AVAILABLE)
+
+    def test_container_mapping_stops_when_pod_read_exhausts_deadline(self):
+        self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
+        clock = [0.0]
+        read_pod = self.api.read_namespaced_pod
+
+        def timed_read(name, namespace, **kwargs):
+            clock[0] += 5
+            return read_pod(name, namespace, **kwargs)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "read_namespaced_pod", side_effect=timed_read
+            ),
+            patch.object(
+                self.reader,
+                "query_container",
+                wraps=self.reader.query_container,
+            ) as query,
+        ):
+            mapping = self.inspector.resolve_container(
+                "jobs", "worker", "trainer", timeout_seconds=5
+            )
+
+        query.assert_not_called()
+        self.assertEqual(mapping.node_name, "gpu-node")
+        self.assertEqual(mapping.status, Availability.UNKNOWN)
+        self.assertIn("deadline", mapping.reason)
+
+    def test_default_reader_reuses_pod_read_for_container_mapping(self):
+        self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
+        inspector = NvidiaGpuInspector(self.api, context="ibm-test")
+        clock = [0.0]
+        read_pod = self.api.read_namespaced_pod
+
+        def timed_read(name, namespace, **kwargs):
+            clock[0] += 2
+            return read_pod(name, namespace, **kwargs)
+
+        with (
+            patch(
+                "krkn_lib.gpu.inspector.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch.object(
+                self.api, "read_namespaced_pod", side_effect=timed_read
+            ) as reads,
+            patch.object(
+                inspector.reader,
+                "_exec",
+                return_value=QueryResult(GPU_LIST, "", 0, "fake"),
+            ) as exec_query,
+        ):
+            mapping = inspector.resolve_container(
+                "jobs", "worker", "trainer", timeout_seconds=5
+            )
+
+        reads.assert_called_once()
+        self.assertEqual(exec_query.call_args.args[-1], 3)
+        self.assertEqual(mapping.status, Availability.AVAILABLE)
+
+    def test_container_mapping_keeps_overridden_reader_interface(self):
+        self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
+
+        class CustomReader(KubernetesPodReader):
+            def query_container(
+                self,
+                namespace,
+                pod_name,
+                container_name,
+                command,
+                timeout_seconds,
+            ):
+                return QueryResult(GPU_LIST, "", 0, "custom")
+
+        inspector = NvidiaGpuInspector(
+            self.api, context="ibm-test", reader=CustomReader(self.api)
+        )
+
+        mapping = inspector.resolve_container("jobs", "worker", "trainer")
+
+        self.assertEqual(mapping.status, Availability.AVAILABLE)
 
     def test_container_mapping_requires_positive_timeout(self):
         with self.assertRaisesRegex(
@@ -509,6 +774,77 @@ class GpuDiscoveryTests(unittest.TestCase):
             controls["clock_control"].status, Availability.AVAILABLE
         )
         self.assertEqual(setter_calls, [])
+
+    def test_nvml_clock_control_finds_later_supported_pair(self):
+        queried = []
+
+        def graphics_clocks(handle, memory_clock):
+            queried.append(memory_clock)
+            if memory_clock == 1500:
+                raise RuntimeError("clock query failed")
+            return [] if memory_clock == 1600 else [900]
+
+        nvml = Obj(
+            nvmlDeviceGetSupportedMemoryClocks=(
+                lambda handle: [1500, 1600, 1700]
+            ),
+            nvmlDeviceGetSupportedGraphicsClocks=graphics_clocks,
+        )
+
+        capabilities = LocalNvmlSource(nvml)._control_capabilities(
+            "handle", "GPU-aaaa"
+        )
+        clock_control = next(
+            item for item in capabilities if item.name == "clock_control"
+        )
+
+        self.assertEqual(queried, [1500, 1600, 1700])
+        self.assertEqual(clock_control.status, Availability.AVAILABLE)
+
+    def test_nvml_clock_control_is_unavailable_after_failed_queries(self):
+        def graphics_clocks(handle, memory_clock):
+            if memory_clock == 1500:
+                return []
+            raise RuntimeError("clock query failed")
+
+        nvml = Obj(
+            nvmlDeviceGetSupportedMemoryClocks=lambda handle: [1500, 1600],
+            nvmlDeviceGetSupportedGraphicsClocks=graphics_clocks,
+        )
+
+        capabilities = LocalNvmlSource(nvml)._control_capabilities(
+            "handle", "GPU-aaaa"
+        )
+        clock_control = next(
+            item for item in capabilities if item.name == "clock_control"
+        )
+
+        self.assertEqual(clock_control.status, Availability.UNAVAILABLE)
+        self.assertEqual(clock_control.reason, "RuntimeError")
+
+    def test_nvml_clock_control_is_unknown_with_unsupported_and_empty(self):
+        class NotSupported(Exception):
+            pass
+
+        def graphics_clocks(handle, memory_clock):
+            if memory_clock == 1500:
+                raise NotSupported
+            return []
+
+        nvml = Obj(
+            NVMLError_NotSupported=NotSupported,
+            nvmlDeviceGetSupportedMemoryClocks=lambda handle: [1500, 1600],
+            nvmlDeviceGetSupportedGraphicsClocks=graphics_clocks,
+        )
+
+        capabilities = LocalNvmlSource(nvml)._control_capabilities(
+            "handle", "GPU-aaaa"
+        )
+        clock_control = next(
+            item for item in capabilities if item.name == "clock_control"
+        )
+
+        self.assertEqual(clock_control.status, Availability.UNKNOWN)
 
     def test_local_nvml_snapshot_returns_when_deadline_expires(self):
         inventory = self.inspector.discover_inventory()

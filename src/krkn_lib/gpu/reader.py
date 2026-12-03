@@ -202,12 +202,16 @@ class KubernetesPodReader:
         container_name: str,
         command: tuple[str, ...],
         timeout_seconds: float,
+        *,
+        _pod: client.V1Pod | None = None,
     ) -> QueryResult:
         self._check_command(command)
         started = time.monotonic()
-        pod = self.core_api.read_namespaced_pod(
-            pod_name, namespace, _request_timeout=timeout_seconds
-        )
+        pod = _pod
+        if pod is None:
+            pod = self.core_api.read_namespaced_pod(
+                pod_name, namespace, _request_timeout=timeout_seconds
+            )
         if pod.status.phase != "Running":
             raise GpuAccessError(f"pod {namespace}/{pod_name} is not running")
         if container_name not in {
