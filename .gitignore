@@ -4,6 +4,8 @@
 dist
 docs/build
 docs/*.rst
+!docs/modules.rst
+!docs/gpu-discovery.rst
 *.pyc
 venv
 _trial_temp

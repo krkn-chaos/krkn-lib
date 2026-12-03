@@ -216,7 +216,7 @@ class KrknTelemetryKubernetes:
                 "Content-type": "application/json",
                 "Accept": "text/plain",
             }
-            json_data = chaos_telemetry.to_json()
+            json_data = chaos_telemetry.to_json(include_gpu=False)
             request = requests.post(
                 url=f"{url}/telemetry",
                 auth=(username, password),

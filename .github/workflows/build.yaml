@@ -248,14 +248,17 @@ jobs:
           run: poetry install --no-interaction
         - name: Generate documentation
           run: |
-            poetry run sphinx-apidoc -o docs/ -f -a -e src/krkn_lib --doc-project "Krkn Foundation Library"
+            poetry run sphinx-apidoc -o docs/ -f -a -e -T src/krkn_lib --doc-project "Krkn Foundation Library"
             poetry run make -C docs html
+            test -f docs/build/html/gpu-discovery.html
+            grep -q 'gpu-discovery.html' docs/build/html/modules.html
         - name: Copy documentation on GitHub Page Repo
           env:
             COLOR: red
           run: |
             find krkn-lib-docs/ -type f ! -name 'index.html' -type d ! -name '.git' -delete 
             cp -R docs/build/html/* krkn-lib-docs
+            test -f krkn-lib-docs/gpu-discovery.html
             
             # generate coverage badge on previously calculated total coverage
             # and copy in the docs page
