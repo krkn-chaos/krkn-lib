@@ -6,6 +6,7 @@ actual Kubernetes clusters or external services.
 """
 
 import base64
+import json
 import os
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
+from krkn_lib.gpu import GpuScenarioTelemetry
 from krkn_lib.k8s import KrknKubernetes
 from krkn_lib.models.krkn import ChaosRunAlert, ChaosRunAlertSummary
 from krkn_lib.models.telemetry import ChaosRunTelemetry, ScenarioTelemetry
@@ -246,6 +248,39 @@ class TestSendTelemetry(unittest.TestCase):
 
         self.mock_logger.info.assert_called_with(
             "successfully sent telemetry data"
+        )
+
+    @patch("requests.post")
+    def test_send_telemetry_omits_gpu_from_legacy_api_payload(self, mock_post):
+        mock_post.return_value.status_code = 200
+        config = {
+            "enabled": True,
+            "api_url": "https://test-api.com",
+            "username": "testuser",
+            "password": "testpass",
+        }
+        run = ChaosRunTelemetry()
+        gpu_scenario = ScenarioTelemetry()
+        gpu_scenario.scenario_type = "gpu"
+        gpu_scenario.gpu = GpuScenarioTelemetry(fault_type="vram-pressure")
+        ordinary_scenario = ScenarioTelemetry()
+        ordinary_scenario.scenario_type = "pod_disruption_scenarios"
+        run.scenarios = [gpu_scenario, ordinary_scenario]
+        full_payload = json.loads(run.to_json())
+
+        result = self.telemetry.send_telemetry(config, "test-uuid", run)
+
+        sent_json = mock_post.call_args.kwargs["data"]
+        sent_payload = json.loads(sent_json)
+        self.assertEqual(result, sent_json)
+        self.assertNotIn("gpu", sent_payload["scenarios"][0])
+        self.assertNotIn("gpu", sent_payload["scenarios"][1])
+        self.assertEqual(
+            sent_payload["scenarios"][0]["scenario_type"], "gpu"
+        )
+        self.assertEqual(
+            json.loads(run.to_json())["scenarios"][0]["gpu"],
+            full_payload["scenarios"][0]["gpu"],
         )
 
     @patch("requests.post")

@@ -124,6 +124,17 @@ class GpuTelemetryTests(unittest.TestCase):
             }
         )
 
+    def test_non_gpu_json_omits_optional_gpu_field(self):
+        scenario = self._scenario(None)
+        scenario.scenario = "pod.yaml"
+        scenario.scenario_type = "pod_disruption_scenarios"
+        run = self._run_telemetry(scenario)
+
+        self.assertNotIn("gpu", json.loads(scenario.to_json()))
+        payload = json.loads(run.to_json())
+        self.assertNotIn("gpu", payload["scenarios"][0])
+        self.assertIsNone(ChaosRunTelemetry(payload).scenarios[0].gpu)
+
     def test_json_and_elastic_round_trip_rebuilds_typed_gpu_records(self):
         scenario = self._scenario(None)
         scenario.gpu = self._gpu_payload()
@@ -170,9 +181,10 @@ class GpuTelemetryTests(unittest.TestCase):
     def test_legacy_scenario_without_gpu_defaults_to_none(self):
         scenario = self._scenario(None)
         legacy = json.loads(scenario.to_json())
-        legacy.pop("gpu")
+        self.assertNotIn("gpu", legacy)
 
         self.assertIsNone(ScenarioTelemetry(legacy).gpu)
+        self.assertIsNone(ScenarioTelemetry({**legacy, "gpu": None}).gpu)
         elastic = ElasticChaosRunTelemetry(
             self._run_telemetry(ScenarioTelemetry(legacy))
         )

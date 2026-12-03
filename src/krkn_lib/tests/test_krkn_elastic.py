@@ -28,7 +28,16 @@ class TestKrknElasticTelemetry(unittest.TestCase):
         self.client = KrknElastic.__new__(KrknElastic)
         self.client.safe_logger = mock.Mock(spec=SafeLogger)
         self.client.es = mock.Mock()
+        self.client._gpu_prepared_indices = {}
         self.indices = self.client.es.indices
+
+    @staticmethod
+    def _gpu_run():
+        run = ChaosRunTelemetry()
+        scenario = ScenarioTelemetry()
+        scenario.gpu = GpuScenarioTelemetry(fault_type="vram-pressure")
+        run.scenarios.append(scenario)
+        return run
 
     def test_index_mapping_keeps_gpu_telemetry_in_source_only(self):
         mapping = ElasticChaosRunTelemetry.index_mapping()
@@ -48,6 +57,48 @@ class TestKrknElasticTelemetry(unittest.TestCase):
                     index="runs",
                     body={"mappings": ElasticChaosRunTelemetry.index_mapping()},
                 )
+
+    def test_prepare_returns_when_index_creation_is_forbidden(self):
+        for require_gpu in (False, True):
+            with self.subTest(require_gpu=require_gpu):
+                self.indices.get.side_effect = NotFoundError(404, "missing", {})
+                self.indices.create.side_effect = AuthorizationException(
+                    403, "denied", {}
+                )
+                if require_gpu:
+                    self.client._gpu_prepared_indices["runs"] = self.client.es
+
+                self.client.prepare_telemetry_index(
+                    "runs", require_gpu=require_gpu
+                )
+
+                self.indices.create.assert_called_once_with(
+                    index="runs",
+                    body={"mappings": ElasticChaosRunTelemetry.index_mapping()},
+                )
+                self.client.safe_logger.warning.assert_called_once()
+                warning = self.client.safe_logger.warning.call_args.args[0]
+                self.assertIn("runs", warning)
+                self.assertIn("template", warning)
+                if require_gpu:
+                    self.assertIn("GPU", warning)
+                    self.assertEqual(
+                        self.client.push_telemetry(self._gpu_run(), "runs"), -1
+                    )
+                    self.client.es.index.assert_not_called()
+
+                    self.indices.get.side_effect = None
+                    self.indices.get.return_value = {
+                        "runs": {"mappings": ElasticChaosRunTelemetry.index_mapping()}
+                    }
+                    self.client.prepare_telemetry_index("runs", require_gpu=True)
+                    self.assertGreaterEqual(
+                        self.client.push_telemetry(self._gpu_run(), "runs"), 0
+                    )
+                    self.client.es.index.assert_called_once()
+
+                self.indices.create.reset_mock()
+                self.client.safe_logger.warning.reset_mock()
 
     def test_prepare_updates_only_the_write_index_of_an_alias(self):
         self.indices.get.return_value = {
@@ -110,21 +161,85 @@ class TestKrknElasticTelemetry(unittest.TestCase):
         with self.assertRaises(AuthorizationException):
             self.client.prepare_telemetry_index("runs", require_gpu=True)
 
-    def test_push_gpu_telemetry_when_startup_cannot_inspect_mapping(self):
-        self.indices.get.side_effect = AuthorizationException(403, "denied", {})
-        self.client.prepare_telemetry_index("runs", require_gpu=True)
-        self.client.es = mock.Mock(spec=["index"])
-        run = ChaosRunTelemetry()
-        scenario = ScenarioTelemetry()
-        scenario.gpu = GpuScenarioTelemetry(fault_type="vram-pressure")
-        run.scenarios.append(scenario)
+    def test_gpu_telemetry_requires_explicit_mapping_preparation(self):
+        run = self._gpu_run()
+        self.indices.get.return_value = {
+            "runs": {"mappings": ElasticChaosRunTelemetry.index_mapping()}
+        }
 
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.indices.get.assert_not_called()
+        self.client.es.index.assert_not_called()
+
+        self.client.prepare_telemetry_index("runs")
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.client.es.index.assert_not_called()
+
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.assertGreaterEqual(self.client.push_telemetry(run, "runs"), 0)
+        self.indices.get.assert_called_with(index="runs")
+        self.assertEqual(self.indices.get.call_count, 2)
+        self.client.es.index.assert_called_once()
+        indexed = self.client.es.index.call_args.kwargs["body"]
+        self.assertEqual(
+            indexed["scenarios"][0]["gpu"],
+            run.scenarios[0].gpu.to_dict(),
+        )
+
+        self.assertEqual(self.client.push_telemetry(run, "other"), -1)
+        self.client.es.index.assert_called_once()
+
+    def test_gpu_preparation_of_missing_index_allows_write(self):
+        run = self._gpu_run()
+        self.indices.get.side_effect = NotFoundError(404, "missing", {})
+
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+
+        self.indices.create.assert_called_once()
         self.assertGreaterEqual(self.client.push_telemetry(run, "runs"), 0)
         self.client.es.index.assert_called_once()
-        self.assertEqual(
-            self.client.es.index.call_args.kwargs["body"]["scenarios"][0]["gpu"],
-            scenario.gpu.to_dict(),
+
+    def test_failed_gpu_repreparation_blocks_later_write(self):
+        run = self._gpu_run()
+        self.indices.get.return_value = {
+            "runs": {"mappings": ElasticChaosRunTelemetry.index_mapping()}
+        }
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.indices.get.return_value = {
+            "runs": {
+                "mappings": {"properties": {"scenarios": {"type": "object"}}}
+            }
+        }
+
+        with self.assertRaisesRegex(ValueError, "use a new index"):
+            self.client.prepare_telemetry_index("runs", require_gpu=True)
+
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.client.es.index.assert_not_called()
+
+    def test_gpu_preparation_does_not_authorize_another_backend_client(self):
+        run = self._gpu_run()
+        self.indices.get.return_value = {
+            "runs": {"mappings": ElasticChaosRunTelemetry.index_mapping()}
+        }
+        self.client.prepare_telemetry_index("runs", require_gpu=True)
+        self.client.es = mock.Mock(spec=["index"])
+
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.client.es.index.assert_not_called()
+
+    def test_gpu_preparation_fails_when_mapping_cannot_be_inspected(self):
+        self.indices.get.side_effect = AuthorizationException(
+            403, "denied", {}
         )
+        with self.assertRaises(AuthorizationException):
+            self.client.prepare_telemetry_index("runs", require_gpu=True)
+        run = self._gpu_run()
+
+        self.assertEqual(self.client.push_telemetry(run, "runs"), -1)
+        self.indices.get.assert_called_once_with(index="runs")
+        self.client.es.index.assert_not_called()
 
     @mock.patch("krkn_lib.elastic.krkn_elastic.requests.get")
     @mock.patch("krkn_lib.elastic.krkn_elastic.Elasticsearch")

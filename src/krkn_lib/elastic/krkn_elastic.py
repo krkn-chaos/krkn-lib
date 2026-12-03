@@ -66,6 +66,7 @@ class KrknElastic:
         es_transport_logger = logging.getLogger("elastic_transport.transport")
         es_transport_logger.setLevel(logging.CRITICAL)
         self.safe_logger = safe_logger
+        self._gpu_prepared_indices: dict[str, object] = {}
 
         try:
             if not elastic_url:
@@ -263,11 +264,13 @@ class KrknElastic:
     ) -> None:
         """Create a missing index and prepare existing mappings for GPU runs.
 
-        Call once during setup, not when indexing documents. If mapping
-        inspection is forbidden, assume the index was provisioned separately.
+        Call once during setup, not when indexing documents. GPU preparation
+        fails if the index mapping cannot be inspected.
         """
         if not index:
             raise ValueError("telemetry index cannot be None or empty")
+        if require_gpu:
+            self._gpu_prepared_indices.pop(index, None)
 
         indices = self.es.indices
         try:
@@ -276,10 +279,9 @@ class KrknElastic:
             if getattr(exc, "status_code", None) == 403:
                 if require_gpu:
                     self.safe_logger.warning(
-                        f"Cannot inspect telemetry index {index}; it must "
-                        "already have the GPU telemetry mapping or a matching "
-                        "index template."
+                        f"Cannot verify GPU telemetry mapping for index {index}"
                     )
+                    raise
                 return
             if not self._is_not_found_error(exc):
                 raise
@@ -289,14 +291,29 @@ class KrknElastic:
                     body={"mappings": ElasticChaosRunTelemetry.index_mapping()},
                 )
             except Exception as create_error:
+                if getattr(create_error, "status_code", None) == 403:
+                    requirement = (
+                        "be provisioned with the GPU mapping (possibly through "
+                        "a matching index template) before GPU uploads"
+                        if require_gpu
+                        else "be provisioned or auto-created from a matching "
+                        "index template"
+                    )
+                    self.safe_logger.warning(
+                        f"Cannot create telemetry index {index}; it must {requirement}"
+                    )
+                    return
                 if getattr(create_error, "error", None) != "resource_already_exists_exception":
                     raise
                 existing = indices.get(index=index)
             else:
+                if require_gpu:
+                    self._gpu_prepared_indices[index] = self.es
                 return
 
         if require_gpu:
             self._prepare_gpu_mapping(index, existing)
+            self._gpu_prepared_indices[index] = self.es
 
     def _prepare_gpu_mapping(self, index: str, existing: dict) -> None:
         # A write alias can retain older indexes with a different schema.
@@ -473,7 +490,7 @@ class KrknElastic:
             return -1
 
     def push_telemetry(self, telemetry: ChaosRunTelemetry, index: str):
-        """Index a run without performing index setup or mapping checks."""
+        """Index a run after explicit preparation of any GPU mapping."""
         if not self.es:
             self.safe_logger.error(
                 "Elasticsearch client is not initialized, "
@@ -483,6 +500,15 @@ class KrknElastic:
         if not index:
             raise Exception("index cannot be None or empty")
         try:
+            if (
+                any(scenario.gpu is not None for scenario in telemetry.scenarios)
+                and self._gpu_prepared_indices.get(index) is not self.es
+            ):
+                raise RuntimeError(
+                    f"GPU telemetry index {index} is not prepared; call "
+                    "prepare_telemetry_index(index, require_gpu=True) "
+                    "before push_telemetry"
+                )
             elastic_chaos = ElasticChaosRunTelemetry(telemetry)
             time_start = time.time()
             # Use to_dict() and low-level index() for compatibility

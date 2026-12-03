@@ -194,7 +194,18 @@ class ScenarioTelemetry:
             self.gpu = None
 
     def to_json(self) -> str:
-        return json.dumps(self, default=lambda o: o.__dict__, indent=4)
+        return json.dumps(self, default=_telemetry_json_default, indent=4)
+
+
+def _telemetry_json_default(value, include_gpu: bool = True):
+    if isinstance(value, ScenarioTelemetry) and (
+        value.gpu is None or not include_gpu
+    ):
+        # Older telemetry services reject the gpu field.
+        data = value.__dict__.copy()
+        data.pop("gpu", None)
+        return data
+    return value.__dict__
 
 
 @dataclass(order=False)
@@ -863,8 +874,12 @@ class ChaosRunTelemetry:
             raw_alerts = json_dict.get("alerts", json_dict.get("failed_alerts"))
             self.alerts = [Alerts(a) for a in raw_alerts] if raw_alerts else []
 
-    def to_json(self) -> str:
-        return json.dumps(self, default=lambda o: o.__dict__, indent=4)
+    def to_json(self, *, include_gpu: bool = True) -> str:
+        return json.dumps(
+            self,
+            default=lambda value: _telemetry_json_default(value, include_gpu),
+            indent=4,
+        )
 
 
 @dataclass(order=False)

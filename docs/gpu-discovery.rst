@@ -154,20 +154,38 @@ Data and access requirements
 Only run workload mapping in an approved test namespace. Discovery and
 snapshots leave cluster resources unchanged.
 
+Telemetry API compatibility
+---------------------------
+
+``krkn-telemetry`` uses the older scenario format. API uploads from
+``send_telemetry`` omit ``gpu`` for every scenario, including GPU scenarios, so
+the service does not need a schema change for this field. The library retains
+GPU data in its models and Elasticsearch/OpenSearch documents; the API upload
+does not carry it.
+
 GPU telemetry index setup
 -------------------------
 
-When Elasticsearch or OpenSearch telemetry is enabled, Krkn creates a
-missing ``elastic.telemetry_index`` (default ``krkn-telemetry``) before scenarios
-run. On GPU runs it also adds missing GPU mappings to compatible existing
-write indexes. Document uploads do not perform mapping checks. Metrics and
-alert indexes still use the backend's normal auto-create behavior.
+Before uploading GPU telemetry, prepare ``elastic.telemetry_index`` (default
+``krkn-telemetry``) once on the same ``KrknElastic`` instance used for uploads:
 
-Manual setup is only needed if the Krkn account cannot prepare the index or
-an existing write index has an incompatible mapping. For a restricted
-account, an administrator can create the index or install a matching index
-template if automatic creation is enabled. Generate the body for
-``PUT /<index-name>`` with:
+.. code-block:: python
+
+   elastic.prepare_telemetry_index("krkn-telemetry", require_gpu=True)
+
+The library does not call this automatically. Preparation creates a missing
+index with the required mapping or adds the GPU mapping to a compatible write
+index. ``push_telemetry`` skips GPU documents until preparation succeeds for
+that index and backend client, returning ``-1`` without indexing. Non-GPU
+telemetry, metrics, and alerts keep the backend's normal auto-create behavior.
+
+Preparation fails if the client cannot inspect the index mapping or update it
+when needed. An administrator can create the index or install a matching index
+template, but the uploading client still needs permission to inspect the
+mapping. If index creation is denied, preparation logs a warning and returns.
+For GPU runs, provision the index with the GPU mapping (directly or from the
+template), then call preparation again so the uploading client can verify it.
+Generate the body for ``PUT /<index-name>`` with:
 
 .. code-block:: bash
 
