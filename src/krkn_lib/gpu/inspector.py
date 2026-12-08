@@ -116,6 +116,10 @@ class NvidiaGpuInspector:
         local_node_name: str | None = None,
         nvml_source: LocalNvmlSource | None = None,
     ):
+        if nvml_source is not None and local_node_name is None:
+            raise ValueError(
+                "local_node_name is required for a local NVML source"
+            )
         self.core_api = core_api
         self.context = context
         self.operator_namespace = operator_namespace
@@ -127,10 +131,7 @@ class NvidiaGpuInspector:
         else:
             self.nvml_source = None
         self._nvml_lock = threading.Lock()
-        if nvml_source is not None and local_node_name is None:
-            raise ValueError(
-                "local_node_name is required for a local NVML source"
-            )
+        self._owns_reader = reader is None
         self.reader = (
             reader
             if reader is not None
@@ -385,6 +386,8 @@ class NvidiaGpuInspector:
             if node_names is None or node.name in selected
         }
         pods, pod_error = self._pods(deadline)
+        if pod_error is None and self._owns_reader:
+            self.reader._seed_driver_pods(pods)
         components = stack_components(pods)
         errors = [pod_error] if pod_error else []
         nodes: dict[str, GpuNode] = {}

@@ -504,11 +504,12 @@ class KrknElastic:
                 any(scenario.gpu is not None for scenario in telemetry.scenarios)
                 and self._gpu_prepared_indices.get(index) is not self.es
             ):
-                raise RuntimeError(
+                self.safe_logger.error(
                     f"GPU telemetry index {index} is not prepared; call "
                     "prepare_telemetry_index(index, require_gpu=True) "
                     "before push_telemetry"
                 )
+                return -1
             elastic_chaos = ElasticChaosRunTelemetry(telemetry)
             time_start = time.time()
             # Use to_dict() and low-level index() for compatibility

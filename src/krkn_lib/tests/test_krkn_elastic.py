@@ -189,6 +189,16 @@ class TestKrknElasticTelemetry(unittest.TestCase):
         self.assertEqual(self.client.push_telemetry(run, "other"), -1)
         self.client.es.index.assert_called_once()
 
+    def test_unprepared_gpu_index_logs_actionable_guidance(self):
+        result = self.client.push_telemetry(self._gpu_run(), "runs")
+        self.assertEqual(result, -1)
+        self.client.es.index.assert_not_called()
+        self.client.safe_logger.error.assert_called_once_with(
+            "GPU telemetry index runs is not prepared; call "
+            "prepare_telemetry_index(index, require_gpu=True) "
+            "before push_telemetry"
+        )
+
     def test_gpu_preparation_of_missing_index_allows_write(self):
         run = self._gpu_run()
         self.indices.get.side_effect = NotFoundError(404, "missing", {})

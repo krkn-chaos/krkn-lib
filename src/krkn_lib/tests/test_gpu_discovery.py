@@ -57,6 +57,12 @@ TOPOLOGY = """\
 GPU0     X      PHB     0-31            0
 """
 
+GPU_OUTPUT = {
+    ("nvidia-smi", "-q", "-x"): GPU_XML,
+    ("nvidia-smi", "-L"): GPU_LIST,
+    ("nvidia-smi", "topo", "-m"): TOPOLOGY,
+}
+
 
 def node(name="gpu-node", capacity=None, allocatable=None, labels=None):
     return Obj(
@@ -529,6 +535,98 @@ class GpuDiscoveryTests(unittest.TestCase):
         reads.assert_called_once()
         self.assertEqual(exec_query.call_args.args[-1], 3)
         self.assertEqual(mapping.status, Availability.AVAILABLE)
+
+    def test_default_reader_reuses_discovery_pod_list_for_node_queries(self):
+        self.api.nodes["second"] = node("second")
+        self.api.pods.append(pod("nvidia-driver-daemonset-def", "second"))
+        inspector = NvidiaGpuInspector(self.api, context="ibm-test")
+
+        def execute(access, command, timeout_seconds):
+            return QueryResult(GPU_OUTPUT[command], "", 0, "fake")
+
+        with (
+            patch.object(
+                self.api,
+                "list_pod_for_all_namespaces",
+                wraps=self.api.list_pod_for_all_namespaces,
+            ) as lists,
+            patch.object(
+                inspector.reader, "_exec", side_effect=execute
+            ) as execs,
+        ):
+            inventory = inspector.discover_inventory()
+
+        self.assertEqual(lists.call_count, 1)
+        self.assertEqual(execs.call_count, 6)
+        self.assertTrue(
+            all(
+                item.status == Availability.AVAILABLE
+                for item in inventory.nodes
+            )
+        )
+
+    def test_fresh_discovery_pod_list_replaces_cached_driver(self):
+        inspector = NvidiaGpuInspector(self.api, context="ibm-test")
+
+        def execute(access, command, timeout_seconds):
+            return QueryResult(GPU_OUTPUT[command], "", 0, "fake")
+
+        with (
+            patch.object(
+                self.api,
+                "list_pod_for_all_namespaces",
+                wraps=self.api.list_pod_for_all_namespaces,
+            ) as lists,
+            patch.object(
+                inspector.reader, "_exec", side_effect=execute
+            ) as execs,
+        ):
+            inspector.discover_inventory()
+            self.api.pods = [pod("nvidia-driver-daemonset-new", "gpu-node")]
+            inspector.discover_inventory()
+
+        self.assertEqual(lists.call_count, 2)
+        self.assertEqual(
+            execs.call_args_list[0].args[0].pod_name,
+            "nvidia-driver-daemonset-abc",
+        )
+        self.assertEqual(
+            execs.call_args_list[3].args[0].pod_name,
+            "nvidia-driver-daemonset-new",
+        )
+
+    def test_explicit_access_pod_takes_precedence_over_discovery_seed(self):
+        self.api.pods.append(pod("access", "gpu-node"))
+        inspector = NvidiaGpuInspector(
+            self.api,
+            context="ibm-test",
+            access_pods={
+                "gpu-node": AccessPod(
+                    "gpu-operator", "access", "nvidia-driver-ctr"
+                )
+            },
+        )
+
+        def execute(access, command, timeout_seconds):
+            return QueryResult(GPU_OUTPUT[command], "", 0, "fake")
+
+        with (
+            patch.object(
+                self.api,
+                "read_namespaced_pod",
+                wraps=self.api.read_namespaced_pod,
+            ) as reads,
+            patch.object(
+                inspector.reader, "_exec", side_effect=execute
+            ) as execs,
+        ):
+            inspector.discover_inventory()
+
+        self.assertEqual(reads.call_count, 3)
+        self.assertEqual(
+            {call.args[0].pod_name for call in execs.call_args_list},
+            {"access"},
+        )
 
     def test_container_mapping_keeps_overridden_reader_interface(self):
         self.api.pods.append(pod("worker", "gpu-node", "jobs", "trainer"))
@@ -1005,6 +1103,81 @@ class NvidiaParserTests(unittest.TestCase):
 
 
 class PodReaderTests(unittest.TestCase):
+    def test_auto_discovered_driver_is_cached_per_node(self):
+        api = FakeApi(
+            pods=[
+                pod("nvidia-driver-daemonset-abc", "gpu-node"),
+                pod("nvidia-driver-daemonset-def", "second"),
+            ]
+        )
+        reader = KubernetesPodReader(api, operator_namespace="gpu-operator")
+        with (
+            patch.object(
+                api, "list_namespaced_pod", wraps=api.list_namespaced_pod
+            ) as lists,
+            patch.object(
+                reader, "_exec", return_value=QueryResult("", "", 0, "fake")
+            ),
+        ):
+            reader.query_node("gpu-node", ("nvidia-smi", "-L"), 1)
+            reader.query_node("gpu-node", ("nvidia-smi", "-q", "-x"), 1)
+            reader.query_node("second", ("nvidia-smi", "-L"), 1)
+
+        self.assertEqual(lists.call_count, 2)
+
+    def test_failed_exec_evicts_cached_driver(self):
+        failures = (
+            QueryResult("", "failed", 1, "fake"),
+            QueryResult("", "deadline exceeded", None, "fake", True),
+            RuntimeError("pod disappeared"),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure):
+                api = FakeApi(
+                    pods=[pod("nvidia-driver-daemonset-old", "gpu-node")]
+                )
+                reader = KubernetesPodReader(api)
+                with (
+                    patch.object(
+                        api,
+                        "list_pod_for_all_namespaces",
+                        wraps=api.list_pod_for_all_namespaces,
+                    ) as lists,
+                    patch.object(
+                        reader,
+                        "_exec",
+                        side_effect=[
+                            QueryResult("", "", 0, "fake"),
+                            failure,
+                            QueryResult("", "", 0, "fake"),
+                        ],
+                    ) as execs,
+                ):
+                    reader.query_node("gpu-node", ("nvidia-smi", "-L"), 1)
+                    if isinstance(failure, Exception):
+                        with self.assertRaises(RuntimeError):
+                            reader.query_node(
+                                "gpu-node", ("nvidia-smi", "-L"), 1
+                            )
+                    else:
+                        self.assertFalse(
+                            reader.query_node(
+                                "gpu-node", ("nvidia-smi", "-L"), 1
+                            ).succeeded
+                        )
+                    api.pods = [pod("nvidia-driver-daemonset-new", "gpu-node")]
+                    reader.query_node("gpu-node", ("nvidia-smi", "-L"), 1)
+
+                self.assertEqual(lists.call_count, 2)
+                self.assertEqual(
+                    [call.args[0].pod_name for call in execs.call_args_list],
+                    [
+                        "nvidia-driver-daemonset-old",
+                        "nvidia-driver-daemonset-old",
+                        "nvidia-driver-daemonset-new",
+                    ],
+                )
+
     def test_explicit_access_pod_must_be_on_selected_node(self):
         api = FakeApi(pods=[pod("driver", "wrong-node")])
         reader = KubernetesPodReader(

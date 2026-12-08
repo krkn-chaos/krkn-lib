@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Mapping, Protocol
+from typing import Mapping, Protocol, Sequence
 
 from kubernetes import client
 from kubernetes.stream import stream
@@ -69,6 +69,35 @@ class KubernetesPodReader:
         self.core_api = core_api
         self.operator_namespace = operator_namespace
         self.access_pods = dict(access_pods or {})
+        self._driver_pods: dict[str, AccessPod] = {}
+
+    @staticmethod
+    def _driver_access(pod: client.V1Pod) -> AccessPod | None:
+        if pod.status.phase != "Running":
+            return None
+        containers = [
+            container.name for container in pod.spec.containers or []
+        ]
+        if "nvidia-driver-ctr" in containers:
+            name = "nvidia-driver-ctr"
+        elif pod.metadata.name.startswith("nvidia-driver-daemonset"):
+            name = next(
+                (item for item in containers if "driver" in item), None
+            )
+        else:
+            name = None
+        if name:
+            return AccessPod(pod.metadata.namespace, pod.metadata.name, name)
+        return None
+
+    def _seed_driver_pods(self, pods: Sequence[client.V1Pod]) -> None:
+        selected: dict[str, AccessPod] = {}
+        for pod in pods:
+            if pod.spec.node_name:
+                access = self._driver_access(pod)
+                if access:
+                    selected.setdefault(pod.spec.node_name, access)
+        self._driver_pods = selected
 
     def _driver_pod(self, node_name: str, timeout_seconds: float) -> AccessPod:
         if node_name in self.access_pods:
@@ -90,6 +119,8 @@ class KubernetesPodReader:
             }:
                 raise GpuAccessError("configured access container is absent")
             return selected
+        if node_name in self._driver_pods:
+            return self._driver_pods[node_name]
         kwargs = {
             "field_selector": f"spec.nodeName={node_name}",
             "_request_timeout": timeout_seconds,
@@ -101,26 +132,12 @@ class KubernetesPodReader:
         else:
             pods = self.core_api.list_pod_for_all_namespaces(**kwargs).items
         for pod in pods:
-            if (
-                pod.spec.node_name != node_name
-                or pod.status.phase != "Running"
-            ):
+            if pod.spec.node_name != node_name:
                 continue
-            containers = [
-                container.name for container in pod.spec.containers or []
-            ]
-            if "nvidia-driver-ctr" in containers:
-                name = "nvidia-driver-ctr"
-            elif pod.metadata.name.startswith("nvidia-driver-daemonset"):
-                name = next(
-                    (item for item in containers if "driver" in item), None
-                )
-            else:
-                name = None
-            if name:
-                return AccessPod(
-                    pod.metadata.namespace, pod.metadata.name, name
-                )
+            access = self._driver_access(pod)
+            if access:
+                self._driver_pods[node_name] = access
+                return access
         raise GpuAccessError(
             f"no running GPU Operator driver pod on {node_name}; "
             "supply an existing access pod"
@@ -189,11 +206,18 @@ class KubernetesPodReader:
         self._check_command(command)
         started = time.monotonic()
         access = self._driver_pod(node_name, timeout_seconds)
-        return self._exec(
-            access,
-            command,
-            timeout_seconds - (time.monotonic() - started),
-        )
+        try:
+            result = self._exec(
+                access,
+                command,
+                timeout_seconds - (time.monotonic() - started),
+            )
+        except Exception:
+            self._driver_pods.pop(node_name, None)
+            raise
+        if not result.succeeded:
+            self._driver_pods.pop(node_name, None)
+        return result
 
     def query_container(
         self,
