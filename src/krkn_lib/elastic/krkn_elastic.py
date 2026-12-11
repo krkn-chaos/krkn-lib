@@ -66,6 +66,7 @@ class KrknElastic:
         es_transport_logger = logging.getLogger("elastic_transport.transport")
         es_transport_logger.setLevel(logging.CRITICAL)
         self.safe_logger = safe_logger
+        self._gpu_prepared_indices: dict[str, object] = {}
 
         try:
             if not elastic_url:
@@ -258,6 +259,106 @@ class KrknElastic:
             return True
         return False
 
+    def prepare_telemetry_index(
+        self, index: str, *, require_gpu: bool = False
+    ) -> None:
+        """Create a missing index and prepare existing mappings for GPU runs.
+
+        Call once during setup, not when indexing documents. GPU preparation
+        fails if the index mapping cannot be inspected.
+        """
+        if not index:
+            raise ValueError("telemetry index cannot be None or empty")
+        if require_gpu:
+            self._gpu_prepared_indices.pop(index, None)
+
+        indices = self.es.indices
+        try:
+            existing = indices.get(index=index)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 403:
+                if require_gpu:
+                    self.safe_logger.warning(
+                        f"Cannot verify GPU telemetry mapping for index {index}"
+                    )
+                    raise
+                return
+            if not self._is_not_found_error(exc):
+                raise
+            try:
+                indices.create(
+                    index=index,
+                    body={"mappings": ElasticChaosRunTelemetry.index_mapping()},
+                )
+            except Exception as create_error:
+                if getattr(create_error, "status_code", None) == 403:
+                    requirement = (
+                        "be provisioned with the GPU mapping (possibly through "
+                        "a matching index template) before GPU uploads"
+                        if require_gpu
+                        else "be provisioned or auto-created from a matching "
+                        "index template"
+                    )
+                    self.safe_logger.warning(
+                        f"Cannot create telemetry index {index}; it must {requirement}"
+                    )
+                    return
+                if getattr(create_error, "error", None) != "resource_already_exists_exception":
+                    raise
+                existing = indices.get(index=index)
+            else:
+                if require_gpu:
+                    self._gpu_prepared_indices[index] = self.es
+                return
+
+        if require_gpu:
+            self._prepare_gpu_mapping(index, existing)
+            self._gpu_prepared_indices[index] = self.es
+
+    def _prepare_gpu_mapping(self, index: str, existing: dict) -> None:
+        # A write alias can retain older indexes with a different schema.
+        write_index = index if index in existing else next(
+            (
+                name
+                for name, definition in existing.items()
+                if (alias := definition.get("aliases", {}).get(index)) is not None
+                and alias.get("is_write_index", len(existing) == 1)
+            ),
+            None,
+        )
+        if write_index is None:
+            raise ValueError(f"Telemetry index {index} has no write index")
+
+        expected = ElasticChaosRunTelemetry.index_mapping()["properties"]["scenarios"]
+        props = existing[write_index]["mappings"].get("properties", {})
+        scenarios = props.get("scenarios")
+        if scenarios is None:
+            update = expected
+        else:
+            scenario_type = expected["type"]
+            gpu_field = expected["properties"]["gpu"]
+            if scenarios.get("type") != scenario_type:
+                raise ValueError(
+                    f"Telemetry index {write_index} requires scenarios to be "
+                    f"{scenario_type}; use a new index or migrate the existing one"
+                )
+            gpu = scenarios.get("properties", {}).get("gpu")
+            if gpu is not None:
+                if (
+                    gpu.get("type", "object") != gpu_field["type"]
+                    or gpu.get("enabled") is not gpu_field["enabled"]
+                ):
+                    raise ValueError(
+                        f"Telemetry index {write_index} has an incompatible "
+                        "scenarios.gpu mapping; use a new index or migrate "
+                        "the existing one"
+                    )
+                return
+            update = {"type": scenario_type, "properties": {"gpu": gpu_field}}
+        self.es.indices.put_mapping(
+            index=write_index, body={"properties": {"scenarios": update}}
+        )
+
     def upload_data_to_elasticsearch(self, item: dict, index: str = "") -> int:
         """uploads captured data in item dictionary to Elasticsearch
 
@@ -389,6 +490,7 @@ class KrknElastic:
             return -1
 
     def push_telemetry(self, telemetry: ChaosRunTelemetry, index: str):
+        """Index a run after explicit preparation of any GPU mapping."""
         if not self.es:
             self.safe_logger.error(
                 "Elasticsearch client is not initialized, "
@@ -398,6 +500,16 @@ class KrknElastic:
         if not index:
             raise Exception("index cannot be None or empty")
         try:
+            if (
+                any(scenario.gpu is not None for scenario in telemetry.scenarios)
+                and self._gpu_prepared_indices.get(index) is not self.es
+            ):
+                self.safe_logger.error(
+                    f"GPU telemetry index {index} is not prepared; call "
+                    "prepare_telemetry_index(index, require_gpu=True) "
+                    "before push_telemetry"
+                )
+                return -1
             elastic_chaos = ElasticChaosRunTelemetry(telemetry)
             time_start = time.time()
             # Use to_dict() and low-level index() for compatibility
