@@ -236,22 +236,34 @@ def _monitor_pods(
                 logging.warning(
                     "resourceVersion expired, refreshing watch"
                 )
-                refreshed = monitor_partial.func()
-                
+                # Preserve positional args (e.g. namespace for
+                # list_namespaced_pod) and selectors; drop the expired
+                # resourceVersion so the refresh can succeed.
+                refresh_keywords = {
+                    key: value
+                    for key, value in monitor_partial.keywords.items()
+                    if key != "resource_version"
+                }
+                refreshed = monitor_partial.func(
+                    *monitor_partial.args,
+                    **refresh_keywords,
+                )
+
                 snapshot.resource_version = (
                     refreshed.metadata.resource_version
                 )
-                
-                updated_keywords = dict(monitor_partial.keywords)
+
+                updated_keywords = dict(refresh_keywords)
                 updated_keywords["resource_version"] = (
                     snapshot.resource_version
                 )
 
                 monitor_partial = partial(
                     monitor_partial.func,
+                    *monitor_partial.args,
                     **updated_keywords,
                 )
-                
+
                 retry_count += 1
                 continue
             raise
@@ -307,6 +319,67 @@ def _is_pod_ready(pod: V1Pod) -> bool:
         if not status.ready:
             return False
     return True
+
+
+def _exact_namespace_from_pattern(namespace_pattern: str):
+    """
+    Return a concrete namespace when `namespace_pattern` can only match
+    that one name, otherwise None so callers keep using the cluster-wide
+    list API.
+
+    Accepts both `re.escape` forms (`^openshift\\-etcd$`) used by
+    container scenarios and hand-written anchors (`^openshift-etcd$`)
+    common in pod scenario files. Regex/wildcard patterns stay
+    cluster-wide.
+
+    Exact patterns must use namespaced listing: CHAOS-1003 showed that
+    `list_pod_for_all_namespaces` blows up / times out on large clusters
+    even when the scenario already targets a single namespace.
+    """
+    if not namespace_pattern or namespace_pattern in ("*", ".*"):
+        return None
+    match = re.fullmatch(r"\^(.+)\$$", namespace_pattern)
+    if not match:
+        return None
+    # re.escape() escapes hyphens; patterns written by hand do not.
+    candidate = match.group(1).replace("\\-", "-")
+    # Only a single DNS-1123 namespace label counts as exact.
+    if re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", candidate):
+        return candidate
+    return None
+
+
+def _pod_list_partial(
+    v1_client: CoreV1Api,
+    namespace_pattern: str,
+    label_selector: str = None,
+    field_selector: str = None,
+    resource_version: str = None,
+):
+    """
+    Build a list/watch partial. Prefer namespaced list when the
+    namespace pattern is an exact match; otherwise list cluster-wide and
+    filter with the regex in `_select_pods` / `_monitor_pods`.
+    """
+    kwargs = {}
+    if label_selector is not None:
+        kwargs["label_selector"] = label_selector
+    if field_selector is not None:
+        kwargs["field_selector"] = field_selector
+    if resource_version is not None:
+        kwargs["resource_version"] = resource_version
+
+    exact_namespace = _exact_namespace_from_pattern(namespace_pattern)
+    if exact_namespace:
+        return partial(
+            v1_client.list_namespaced_pod,
+            exact_namespace,
+            **kwargs,
+        )
+    return partial(
+        v1_client.list_pod_for_all_namespaces,
+        **kwargs,
+    )
 
 
 def select_and_monitor_by_label(
@@ -400,8 +473,9 @@ def select_and_monitor_by_name_pattern_and_namespace_pattern(
     except re.error as e:
         raise Exception(f"invalid pod namespace regex: {e}")
 
-    select_partial = partial(
-        v1_client.list_pod_for_all_namespaces,
+    select_partial = _pod_list_partial(
+        v1_client,
+        namespace_pattern,
         field_selector="status.phase=Running",
     )
     snapshot = _select_pods(
@@ -410,8 +484,9 @@ def select_and_monitor_by_name_pattern_and_namespace_pattern(
         namespace_pattern=namespace_pattern,
     )
 
-    monitor_partial = partial(
-        v1_client.list_pod_for_all_namespaces,
+    monitor_partial = _pod_list_partial(
+        v1_client,
+        namespace_pattern,
         resource_version=snapshot.resource_version,
     )
     pool = ThreadPoolExecutor(max_workers=1)
@@ -463,8 +538,9 @@ def select_and_monitor_by_namespace_pattern_and_label(
     except re.error as e:
         raise Exception(f"invalid pod namespace regex: {e}")
 
-    select_partial = partial(
-        v1_client.list_pod_for_all_namespaces,
+    select_partial = _pod_list_partial(
+        v1_client,
+        namespace_pattern,
         label_selector=label_selector,
         field_selector="status.phase=Running",
     )
@@ -473,10 +549,11 @@ def select_and_monitor_by_namespace_pattern_and_label(
         namespace_pattern=namespace_pattern,
     )
 
-    monitor_partial = partial(
-        v1_client.list_pod_for_all_namespaces,
-        resource_version=snapshot.resource_version,
+    monitor_partial = _pod_list_partial(
+        v1_client,
+        namespace_pattern,
         label_selector=label_selector,
+        resource_version=snapshot.resource_version,
     )
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(
